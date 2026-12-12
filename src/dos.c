@@ -452,12 +452,14 @@ static int dos_getchar(void)
 /* ---------- memory management and _EXEC ---------- */
 
 /* Memory region for _MALLOC and child programs: from the end of
- * the shell image to below the shell stack (top $80000).  Blocks
- * carry a 16-byte Human68k-style header (MCB: prev, parent/owner,
+ * the shell image rounded up to 8 KiB, to the installed RAM end
+ * recorded in SRAM at $ED0008.  The OS stack grows below $6800.
+ * Blocks carry a 16-byte Human68k-style header (MCB: prev, parent/owner,
  * block end, next); the usable area follows it.  For a program
  * block the PSP is at MCB+16 and the image at MCB+256. */
 extern char _end;            /* end of shell BSS */
-#define MEM_END        0x78000
+#define SRAM_RAM_END    (*(volatile const unsigned long *)0xED0008UL)
+#define MAX_RAM_END     0xC00000UL
 
 struct mcb {
     struct mcb *prev;
@@ -469,24 +471,29 @@ struct mcb {
 static struct dos_psp shell_psp;
 /* cur_psp declared above; initialized in dos_init_psp() */
 static int mem_ready;
+static struct mcb *mem_head;
 static int last_exit_code;
 
 static char *mem_start(void)
 {
-    return (char *)(((unsigned long)&_end + 15) & ~15UL);
+    return (char *)(((unsigned long)&_end + 0x1FFFUL) & ~0x1FFFUL);
 }
 
 static void mem_init(void)
 {
-    struct mcb *m;
+    unsigned long end;
     if (mem_ready)
         return;
     mem_ready = 1;
-    m = (struct mcb *)mem_start();
-    m->prev = NULL;
-    m->parent = NULL;
-    m->block_end = (void *)MEM_END;
-    m->next = NULL;
+    end = SRAM_RAM_END;
+    if (end < 0x100000UL || end > MAX_RAM_END ||
+        end < (unsigned long)mem_start() + 16)
+        return;
+    mem_head = (struct mcb *)mem_start();
+    mem_head->prev = NULL;
+    mem_head->parent = NULL;
+    mem_head->block_end = (void *)end;
+    mem_head->next = NULL;
 }
 
 /* allocate a block with at least `size` usable bytes for owner;
@@ -498,7 +505,7 @@ static struct mcb *mem_alloc(unsigned long size, void *owner)
     unsigned long need = (size + 16 + 15) & ~15UL;
 
     mem_init();
-    for (m = (struct mcb *)mem_start(); m; m = m->next) {
+    for (m = mem_head; m; m = m->next) {
         unsigned long avail = (char *)m->block_end - (char *)m;
         if (!m->parent && avail >= need &&
             (!best || avail < (unsigned long)((char *)best->block_end - (char *)best)))
@@ -526,7 +533,7 @@ static unsigned long mem_largest_free(void)
     struct mcb *m;
     unsigned long best = 0;
     mem_init();
-    for (m = (struct mcb *)mem_start(); m; m = m->next) {
+    for (m = mem_head; m; m = m->next) {
         if (!m->parent) {
             unsigned long avail =
                 (char *)m->block_end - (char *)m - 16;
@@ -560,7 +567,7 @@ static struct mcb *mem_find(void *ptr)
 {
     struct mcb *m;
     mem_init();
-    for (m = (struct mcb *)mem_start(); m; m = m->next)
+    for (m = mem_head; m; m = m->next)
         if ((char *)m + 16 == (char *)ptr)
             return m;
     return NULL;
@@ -620,7 +627,7 @@ static void mem_free_owner(void *owner)
 {
     struct mcb *m;
     mem_init();
-    for (m = (struct mcb *)mem_start(); m; ) {
+    for (m = mem_head; m; ) {
         struct mcb *next = m->next;
         if (m->parent == owner) {
             m->parent = NULL;
@@ -730,8 +737,13 @@ static int load_program(const char *file,
     hdr.bss_size = get_be32(hdrbuf + 20);
     hdr.reloc_size = get_be32(hdrbuf + 24);
     hdr.sym_size = get_be32(hdrbuf + 28);
+    if (hdr.text_size > MAX_RAM_END ||
+        hdr.data_size > MAX_RAM_END - hdr.text_size) {
+        f_close(&fil);
+        return DOS_ERR_INVALID_FN;
+    }
     image_size = hdr.text_size + hdr.data_size;
-    if (image_size > 0x100000 || hdr.bss_size > 0x100000 ||
+    if (hdr.bss_size > MAX_RAM_END - image_size ||
         hdr.entry >= image_size) {
         f_close(&fil);
         return DOS_ERR_INVALID_FN;

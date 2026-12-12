@@ -4,7 +4,7 @@
     .text
     .globl    _start
 _start:
-    movea.l    #0x80000, %sp        | stack top (within first 1MB)
+    movea.l    #0x6800, %sp        | OS stack grows below the image
     move.w    %d7, boot_pda_mode    | save boot drive pda_mode
 
     | clear BSS
