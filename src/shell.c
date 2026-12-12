@@ -11,8 +11,8 @@
 #include "dos.h"
 #include "minilibc.h"
 
-/* FORMAT/MOUNT have no Human68k DOS equivalent: plain helpers in dos.c */
-int dos_format(int letter);
+/* MOUNT has no Human68k DOS equivalent: plain helper in dos.c */
+void dos_mem_info(unsigned long *, unsigned long *, unsigned long *);
 int dos_remount(int letter);
 
 #define VERSION "0.1"
@@ -240,7 +240,7 @@ static void cmd_help(void)
 "  MKDIR dir         create directory\r\n"
 "  RMDIR dir         remove empty directory\r\n"
 "  FREE [drive]      show free space\r\n"
-"  FORMAT B:         format drive B: as FAT12 (data disk)\r\n"
+"  MEMFREE           show free memory\r\n"
 "  MOUNT [drive]     remount drive (after changing disks)\r\n"
 "  RUN file [args]   run .X program (DOS _EXEC)\r\n"
 "  CLS               clear screen\r\n"
@@ -675,25 +675,6 @@ static void cmd_free(const char *arg)
            (unsigned long)fi.max * fi.sec * (fi.byte / 1024));
 }
 
-static void cmd_format(const char *arg)
-{
-    int letter = drive_arg(arg);
-    int r;
-
-    if (letter != 'B') {
-        con_puts("FORMAT is only allowed for drive B:\r\n"
-             "(formatting A: would destroy Halfling68k itself)\r\n");
-        return;
-    }
-    if (!ask_yesno("Format drive B: as FAT12? All data will be lost. (y/n) "))
-        return;
-    r = dos_format('B');
-    if (r < 0)
-        print_err(r);
-    else
-        con_puts("Format complete.\r\n");
-}
-
 static void cmd_mount(const char *arg)
 {
     int letter = drive_arg(arg);
@@ -858,8 +839,13 @@ static void dispatch(char *line)
         cmd_rmdir(arg1);
     else if (!strcasecmp(cmd, "FREE") || !strcasecmp(cmd, "DF"))
         cmd_free(arg1);
-    else if (!strcasecmp(cmd, "FORMAT"))
-        cmd_format(arg1);
+    else if (!strcasecmp(cmd, "MEMFREE")) {
+        unsigned long total, freeb, largest;
+        dos_mem_info(&total, &freeb, &largest);
+        con_printf("Memory: %lu KB free / %lu KB total, "
+                   "largest block %lu KB\r\n",
+                   freeb / 1024, total / 1024, largest / 1024);
+    }
     else if (!strcasecmp(cmd, "MOUNT"))
         cmd_mount(arg1);
     else if (!strcasecmp(cmd, "CLS"))

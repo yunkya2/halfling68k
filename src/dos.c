@@ -7,8 +7,8 @@
  * goes to FatFs volumes A: (boot floppy) and B: (other floppy),
  * mounted lazily on first access.
  *
- * FORMAT and MOUNT have no Human68k DOS equivalent, so they are
- * plain C helpers (dos_format/dos_remount) for the shell, not
+ * MOUNT has no Human68k DOS equivalent, so it is
+ * a plain C helper (dos_remount) for the shell, not
  * F-line calls.
  */
 #include "../fatfs/ff.h"
@@ -205,7 +205,6 @@ static int conctrl_screen_mode(int mode)
 
 static FATFS fs[2];
 static int mounted[2];
-static BYTE mkfs_work[4096];
 
 static int dos_err(FRESULT r)
 {
@@ -286,45 +285,6 @@ int dos_remount(int letter)
     return ensure_mounted_idx(idx);
 }
 
-int dos_format(int letter)
-{
-    MKFS_PARM parm;
-    FRESULT r;
-    BYTE sect[1024];
-    char drv[3];
-
-    if (letter != 'B')
-        return DOS_ERR_DENIED;
-    drv[0] = 'B';
-    drv[1] = ':';
-    drv[2] = 0;
-    parm.fmt = FM_FAT | FM_SFD;
-    parm.n_fat = 2;
-    parm.align = 0;
-    parm.n_root = 192;
-    parm.au_size = 0;
-    r = f_mkfs(drv, &parm, mkfs_work, sizeof mkfs_work);
-    if (r != FR_OK)
-        return dos_err(r);
-    /* Make it look like a Human68k format: media byte 0xFE in the
-     * boot sector and at the head of both FATs. */
-    if (disk_read(1, sect, 0, 1) == RES_OK) {
-        int rsvd = sect[14] | (sect[15] << 8);
-        int spf = sect[22] | (sect[23] << 8);
-        sect[21] = 0xFE;
-        disk_write(1, sect, 0, 1);
-        if (disk_read(1, sect, rsvd, 1) == RES_OK) {
-            sect[0] = 0xFE;
-            disk_write(1, sect, rsvd, 1);
-        }
-        if (disk_read(1, sect, rsvd + spf, 1) == RES_OK) {
-            sect[0] = 0xFE;
-            disk_write(1, sect, rsvd + spf, 1);
-        }
-    }
-    return dos_remount('B');
-}
-
 struct dos_psp;
 static struct dos_psp *cur_psp;    /* defined with memory manager below */
 
@@ -349,11 +309,80 @@ static int alloc_handle(void)
     return -1;
 }
 
+
+/* Human68k file names are 18+3 but only the first 8+3 are
+ * significant, so programs may pass longer names to DOS calls.
+ * Truncate each path component to 8+3 before handing it to
+ * FatFs (non-LFN), which would otherwise reject the name. */
+static char norm_buf[2][192];
+static int norm_idx;
+
+static int sjis_lead(unsigned char c)
+{
+    return (c >= 0x81 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFC);
+}
+
+static const char *norm_path(const char *path)
+{
+    char *out = norm_buf[norm_idx];
+    const char *p = path;
+    char *o = out;
+    norm_idx ^= 1;
+    if (!path)
+        return path;
+    if (p[0] && p[1] == ':') {    /* drive */
+        *o++ = *p++;
+        *o++ = *p++;
+    }
+    while (*p) {
+        const char *comp = p, *dot = 0, *end;
+        int stem, ext, i;
+        while (*p && *p != '/' && *p != '\\') {
+            if (*p == '.')
+                dot = p;
+            p++;
+        }
+        end = p;
+        if (end - comp == 1 && comp[0] == '.')
+            dot = 0;
+        if (end - comp == 2 && comp[0] == '.' && comp[1] == '.')
+            dot = 0;
+        stem = dot ? dot - comp : end - comp;
+        if (stem > 8) {
+            stem = 8;
+            /* do not split a SJIS double-byte character */
+            for (i = 0; i < stem; i++)
+                if (sjis_lead((unsigned char)comp[i])) {
+                    if (i == stem - 1)
+                        stem--;
+                    i++;
+                }
+        }
+        memcpy(o, comp, stem);
+        o += stem;
+        if (dot) {
+            ext = end - dot - 1;
+            if (ext > 3)
+                ext = 3;
+            *o++ = '.';
+            memcpy(o, dot + 1, ext);
+            o += ext;
+        }
+        if (*p)
+            *o++ = *p++;
+        if (o - out > 180)
+            break;
+    }
+    *o = 0;
+    return out;
+}
+
 static int open_common(const char *name, BYTE mode)
 {
     int idx, err;
     FRESULT r;
 
+    name = norm_path(name);
     err = ensure_mounted_path(name);
     if (err)
         return err;
@@ -704,6 +733,25 @@ static unsigned long mem_largest_free(void)
 
 /* Give a process the largest contiguous free block.  Keep the size
  * check here so an image cannot overlap its own stack. */
+/* total/free/largest-free usable bytes for the MEMFREE command */
+void dos_mem_info(unsigned long *total, unsigned long *free_bytes,
+                  unsigned long *largest)
+{
+    struct mcb *m;
+    mem_init();
+    *total = *free_bytes = *largest = 0;
+    for (m = mem_head; m; m = m->next) {
+        unsigned long usable =
+            (unsigned long)((char *)m->block_end - (char *)m - 16);
+        *total += usable;
+        if (!m->parent) {
+            *free_bytes += usable;
+            if (usable > *largest)
+                *largest = usable;
+        }
+    }
+}
+
 static struct mcb *mem_alloc_largest(unsigned long minimum, void *owner)
 {
     struct mcb *m, *best = NULL;
@@ -1735,25 +1783,25 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         err = ensure_mounted_path(ARG_P(0));
         if (err)
             return err;
-        return dos_err(f_mkdir(ARG_P(0)));
+        return dos_err(f_mkdir(norm_path(ARG_P(0))));
     case 0x3A:    /* _RMDIR */
         err = ensure_mounted_path(ARG_P(0));
         if (err)
             return err;
         {
             FILINFO fno;
-            r = f_stat(ARG_P(0), &fno);
+            r = f_stat(norm_path(ARG_P(0)), &fno);
             if (r != FR_OK)
                 return dos_err(r);
             if (!(fno.fattrib & AM_DIR))
                 return DOS_ERR_DENIED;
         }
-        return dos_err(f_unlink(ARG_P(0)));
+        return dos_err(f_unlink(norm_path(ARG_P(0))));
     case 0x3B:    /* _CHDIR */
         err = ensure_mounted_path(ARG_P(0));
         if (err)
             return err;
-        return dos_err(f_chdir(ARG_P(0)));
+        return dos_err(f_chdir(norm_path(ARG_P(0))));
     case 0x3C:    /* _CREATE */
         if (ARG_W(4) & (AM_VOL | AM_DIR))
             return DOS_ERR_DENIED;
@@ -1824,7 +1872,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         err = ensure_mounted_path(ARG_P(0));
         if (err)
             return err;
-        return dos_err(f_unlink(ARG_P(0)));
+        return dos_err(f_unlink(norm_path(ARG_P(0))));
     case 0x42: {    /* _SEEK */
         FSIZE_t pos;
         idx = handle_idx(ARG_W(0));
@@ -1849,12 +1897,12 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         if (err)
             return err;
         if (ARG_W(4) < 0) {
-            r = f_stat(ARG_P(0), &fno);
+            r = f_stat(norm_path(ARG_P(0)), &fno);
             if (r != FR_OK)
                 return dos_err(r);
             return fno.fattrib;
         }
-        r = f_chmod(ARG_P(0), (BYTE)ARG_W(4),
+        r = f_chmod(norm_path(ARG_P(0)), (BYTE)ARG_W(4),
                 AM_RDO | AM_HID | AM_SYS | AM_ARC);
         if (r != FR_OK)
             return dos_err(r);
@@ -1895,7 +1943,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         return 0;
     }
     case 0x4E:    /* _FILES */
-        return dos_files(ARG_P(0), ARG_P(4), ARG_W(8));
+        return dos_files(norm_path(ARG_P(0)), ARG_P(4), ARG_W(8));
     case 0x4F:    /* _NFILES */
         return dos_nfiles(ARG_P(0));
     case 0x65:    /* _RENAME (pre-v3 numbering) */
@@ -1903,7 +1951,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         err = ensure_mounted_path(ARG_P(0));
         if (err)
             return err;
-        return dos_err(f_rename(ARG_P(0), ARG_P(4)));
+        return dos_err(f_rename(norm_path(ARG_P(0)), norm_path(ARG_P(4))));
     case 0x66:    /* _FILEDATE (pre-v3 numbering) */
     case 0x87: {    /* _FILEDATE: datetime -1 = get */
         FILINFO fno;
