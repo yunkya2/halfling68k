@@ -932,39 +932,21 @@ static int exec_depth;
 static int read_exact(FIL *fil, void *buf, unsigned long len)
 {
     unsigned char *p = buf;
-    /* Keep resident-driver timer interrupts out of the whole
-     * load: MCDRV068's handler corrupts IOCS disk state when it
-     * runs between sector reads. */
-    volatile unsigned char *imra = (volatile unsigned char *)0xE88013;
-    volatile unsigned char *imrb = (volatile unsigned char *)0xE88015;
-    unsigned char save_a = *imra, save_b = *imrb;
-    int result = 0;
-    /* Stop the other DMAC channels (ADPCM ch3 etc.) while the
-     * floppy DMA (ch2) runs; a resident PCM driver leaves ch3
-     * active and its completion interrupts corrupt the load. */
-    volatile unsigned char *ccr3 = (volatile unsigned char *)0xE840C7;
-    *imra = 0;
-    *imrb = 0;
-    *ccr3 = 0;    /* stop ADPCM DMA; driver restarts it on use */
     while (len > 0) {
         UINT br;
         unsigned long chunk = len > 8192 ? 8192 : len;
-        if (f_read(fil, p, (UINT)chunk, &br) != FR_OK || br == 0) {
-            result = -1;
-            break;
-        }
+        if (f_read(fil, p, (UINT)chunk, &br) != FR_OK || br == 0)
+            return -1;
         p += br;
         len -= br;
     }
-    *imra = save_a;
-    *imrb = save_b;
-    return result;
+    return 0;
 }
 
 /* load an .X file into a fresh memory block; on success returns
  * slot index in loaded[] or negative DOS error.  If loadaddr is
  * non-NULL (mode 3), load there instead without PSP/block. */
-static int load_program_inner(const char *file,
+static int load_program(const char *file,
             const struct dos_comline *cmdline,
             const char *envptr,
             void *loadaddr, unsigned long limit)
@@ -1193,27 +1175,6 @@ static int load_program_inner(const char *file,
     loaded[slot].entry = prog + hdr.entry;
     loaded[slot].a1 = bss_end;
     return slot;
-}
-
-/* Load with resident-driver interrupts masked for the whole
- * operation (open, read, relocation): a resident music
- * driver's timer handler running mid-load corrupts IOCS
- * disk state and the loaded image. */
-static int load_program(const char *file,
-            const struct dos_comline *cmdline,
-            const char *envptr,
-            void *loadaddr, unsigned long limit)
-{
-    volatile unsigned char *imra = (volatile unsigned char *)0xE88013;
-    volatile unsigned char *imrb = (volatile unsigned char *)0xE88015;
-    unsigned char save_a = *imra, save_b = *imrb;
-    int r;
-    *imra = 0;
-    *imrb = 0;
-    r = load_program_inner(file, cmdline, envptr, loadaddr, limit);
-    *imra = save_a;
-    *imrb = save_b;
-    return r;
 }
 
 /* run a loaded program; returns its exit code */
