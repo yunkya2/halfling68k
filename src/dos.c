@@ -1,0 +1,1523 @@
+/* Halfling68k DOS-call server: F-line dispatch on top of FatFs + IOCS.
+ *
+ * The F-line entry stub (doscall.s) extracts the function number
+ * from the $FFxx opcode and calls dos_dispatch() with a pointer to
+ * the caller's stack arguments (first argument at the lowest
+ * address).  Character I/O goes to IOCS ROM services; file I/O
+ * goes to FatFs volumes A: (boot floppy) and B: (other floppy),
+ * mounted lazily on first access.
+ *
+ * FORMAT and MOUNT have no Human68k DOS equivalent, so they are
+ * plain C helpers (dos_format/dos_remount) for the shell, not
+ * F-line calls.
+ */
+#include "../fatfs/ff.h"
+#include "../fatfs/diskio.h"
+#include "dos.h"
+#include "minilibc.h"
+
+#ifndef AM_VOL
+#define AM_VOL    0x08    /* volume label attribute (not in FatFs) */
+#endif
+
+/* ---------- IOCS helpers ---------- */
+
+static int iocs0(int fn)
+{
+    register int _d0 __asm__("d0") = fn;
+    __asm__ __volatile__("trap #15" : "+d"(_d0) : : "cc", "memory");
+    return _d0;
+}
+
+static int iocs1(int fn, int d1)
+{
+    register int _d0 __asm__("d0") = fn;
+    register int _d1 __asm__("d1") = d1;
+    __asm__ __volatile__("trap #15"
+                 : "+d"(_d0), "+d"(_d1)
+                 :
+                 : "cc", "memory");
+    return _d0;
+}
+
+static int iocs_a1(int fn, const void *a1)
+{
+    register int _d0 __asm__("d0") = fn;
+    register const void *_a1 __asm__("a1") = a1;
+    __asm__ __volatile__("trap #15"
+                 : "+d"(_d0), "+a"(_a1)
+                 :
+                 : "cc", "memory");
+    return _d0;
+}
+
+/* ---------- volumes ---------- */
+
+static FATFS fs[2];
+static int mounted[2];
+static BYTE mkfs_work[4096];
+
+static int dos_err(FRESULT r)
+{
+    switch (r) {
+    case FR_OK:            return 0;
+    case FR_NO_FILE:        return DOS_ERR_NO_FILE;
+    case FR_NO_PATH:        return DOS_ERR_NO_PATH;
+    case FR_INVALID_NAME:        return DOS_ERR_INVALID_NAME;
+    case FR_DENIED:            return DOS_ERR_DENIED;
+    case FR_EXIST:            return DOS_ERR_EXISTS;
+    case FR_INVALID_DRIVE:        return DOS_ERR_INVALID_DRIVE;
+    case FR_WRITE_PROTECTED:    return DOS_ERR_WRITE_PROTECT;
+    case FR_TOO_MANY_OPEN_FILES:    return DOS_ERR_TOO_MANY;
+    case FR_INVALID_PARAMETER:    return DOS_ERR_INVALID_FN;
+    default:            return DOS_ERR_DRIVE_NOT_READY;
+    }
+}
+
+/* drive index 0/1 a path refers to, or -1 for current drive */
+static int path_drive_idx(const char *path)
+{
+    if (path && path[0] && path[1] == ':') {
+        int c = path[0];
+        if (c >= 'a' && c <= 'z')
+            c -= 32;
+        if (c == 'A' || c == 'B')
+            return c - 'A';
+        return -2;    /* invalid drive letter */
+    }
+    return -1;
+}
+
+static int cur_drive_idx(void)
+{
+    char cwd[8];
+    if (f_getcwd(cwd, sizeof cwd) == FR_OK && cwd[1] == ':')
+        return cwd[0] - 'A';
+    return 0;
+}
+
+/* mount drive idx if needed; return 0 or DOS error */
+static int ensure_mounted_idx(int idx)
+{
+    char drv[3];
+    FRESULT r;
+
+    if (idx < 0 || idx > 1)
+        return DOS_ERR_INVALID_DRIVE;
+    if (mounted[idx])
+        return 0;
+    drv[0] = (char)('A' + idx);
+    drv[1] = ':';
+    drv[2] = 0;
+    r = f_mount(&fs[idx], drv, 1);
+    if (r != FR_OK)
+        return dos_err(r);
+    mounted[idx] = 1;
+    return 0;
+}
+
+/* make sure the drive a path refers to is mounted */
+static int ensure_mounted_path(const char *path)
+{
+    int idx = path_drive_idx(path);
+    if (idx == -2)
+        return DOS_ERR_INVALID_DRIVE;
+    if (idx < 0)
+        idx = cur_drive_idx();
+    return ensure_mounted_idx(idx);
+}
+
+int dos_remount(int letter)
+{
+    int idx = letter - 'A';
+    if (idx < 0 || idx > 1)
+        return DOS_ERR_INVALID_DRIVE;
+    mounted[idx] = 0;
+    return ensure_mounted_idx(idx);
+}
+
+int dos_format(int letter)
+{
+    MKFS_PARM parm;
+    FRESULT r;
+    BYTE sect[1024];
+    char drv[3];
+
+    if (letter != 'B')
+        return DOS_ERR_DENIED;
+    drv[0] = 'B';
+    drv[1] = ':';
+    drv[2] = 0;
+    parm.fmt = FM_FAT | FM_SFD;
+    parm.n_fat = 2;
+    parm.align = 0;
+    parm.n_root = 192;
+    parm.au_size = 0;
+    r = f_mkfs(drv, &parm, mkfs_work, sizeof mkfs_work);
+    if (r != FR_OK)
+        return dos_err(r);
+    /* Make it look like a Human68k format: media byte 0xFE in the
+     * boot sector and at the head of both FATs. */
+    if (disk_read(1, sect, 0, 1) == RES_OK) {
+        int rsvd = sect[14] | (sect[15] << 8);
+        int spf = sect[22] | (sect[23] << 8);
+        sect[21] = 0xFE;
+        disk_write(1, sect, 0, 1);
+        if (disk_read(1, sect, rsvd, 1) == RES_OK) {
+            sect[0] = 0xFE;
+            disk_write(1, sect, rsvd, 1);
+        }
+        if (disk_read(1, sect, rsvd + spf, 1) == RES_OK) {
+            sect[0] = 0xFE;
+            disk_write(1, sect, rsvd + spf, 1);
+        }
+    }
+    return dos_remount('B');
+}
+
+struct dos_psp;
+static struct dos_psp *cur_psp;    /* defined with memory manager below */
+
+/* ---------- file handles ---------- */
+
+#define MAX_HANDLES    16
+#define HANDLE_BASE    5    /* 0-4 are standard devices */
+
+static struct {
+    FIL fil;
+    int used;
+    void *owner;        /* PSP of the opener */
+    char name[176];
+} handles[MAX_HANDLES];
+
+static int alloc_handle(void)
+{
+    int i;
+    for (i = 0; i < MAX_HANDLES; i++)
+        if (!handles[i].used)
+            return i;
+    return -1;
+}
+
+static int open_common(const char *name, BYTE mode)
+{
+    int idx, err;
+    FRESULT r;
+
+    err = ensure_mounted_path(name);
+    if (err)
+        return err;
+    idx = alloc_handle();
+    if (idx < 0)
+        return DOS_ERR_TOO_MANY;
+    r = f_open(&handles[idx].fil, name, mode);
+    if (r != FR_OK)
+        return dos_err(r);
+    handles[idx].used = 1;
+    handles[idx].owner = cur_psp;
+    strncpy(handles[idx].name, name, sizeof handles[idx].name - 1);
+    handles[idx].name[sizeof handles[idx].name - 1] = 0;
+    return idx + HANDLE_BASE;
+}
+
+static int handle_idx(int handle)
+{
+    int idx = handle - HANDLE_BASE;
+    if (idx < 0 || idx >= MAX_HANDLES || !handles[idx].used)
+        return -1;
+    return idx;
+}
+
+/* ---------- file search (_FILES/_NFILES) ---------- */
+
+#define MAX_SEARCHES    4
+#define SEARCH_MAGIC    0x4653484CUL    /* "FSHL" in filbuf.dirsec */
+
+static struct {
+    DIR dj;
+    int used;
+    int atr;        /* attribute mask */
+    int label_pending;    /* volume label not yet returned */
+    char label[16];
+} searches[MAX_SEARCHES];
+
+static int is_sjis_lead(unsigned char c)
+{
+    return (c >= 0x81 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFC);
+}
+
+/* last path separator that is not an SJIS trail byte, or NULL */
+static const char *last_sep(const char *s)
+{
+    const char *last = NULL;
+    while (*s) {
+        unsigned char c = (unsigned char)*s;
+        if (is_sjis_lead(c) && s[1]) {
+            s += 2;
+            continue;
+        }
+        if (c == '/' || c == '\\')
+            last = s;
+        s++;
+    }
+    return last;
+}
+
+/* split path into dir part (into dirbuf) and name pattern (returned) */
+static const char *split_path(const char *path, char *dirbuf)
+{
+    const char *sep = last_sep(path);
+    if (sep) {
+        size_t n = (size_t)(sep - path);
+        if (n == 0)
+            strcpy(dirbuf, "/");
+        else {
+            strncpy(dirbuf, path, n);
+            dirbuf[n] = 0;
+            if (n == 2 && dirbuf[1] == ':') {
+                dirbuf[2] = path[2];
+                dirbuf[3] = 0;
+            }
+        }
+        return sep + 1;
+    }
+    if (path[0] && path[1] == ':') {
+        dirbuf[0] = path[0];
+        dirbuf[1] = ':';
+        dirbuf[2] = 0;
+        return path + 2;
+    }
+    strcpy(dirbuf, ".");
+    return path;
+}
+
+static void fill_filbuf(struct dos_filbuf *buf, const FILINFO *fno)
+{
+    const char *dot = strrchr(fno->fname, '.');
+    int i;
+
+    memset(buf->filename, ' ', 8);
+    memset(buf->ext, ' ', 3);
+    if (dot && dot != fno->fname) {
+        int n = (int)(dot - fno->fname);
+        if (n > 8)
+            n = 8;
+        memcpy(buf->filename, fno->fname, n);
+        for (i = 0; i < 3 && dot[1 + i]; i++)
+            buf->ext[i] = dot[1 + i];
+    } else {
+        int n = (int)strlen(fno->fname);
+        if (n > 8)
+            n = 8;
+        memcpy(buf->filename, fno->fname, n);
+    }
+    buf->atr = fno->fattrib;
+    buf->time = fno->ftime;
+    buf->date = fno->fdate;
+    buf->filelen = (unsigned int)fno->fsize;
+    strncpy(buf->name, fno->fname, sizeof buf->name - 1);
+    buf->name[sizeof buf->name - 1] = 0;
+}
+
+/* attribute mask test, MS-DOS style: normal files always match;
+ * hidden/system/volume/directory entries need their bit in mask */
+static int atr_match(int entry_atr, int mask)
+{
+    /* a search including the volume attribute finds only the label */
+    if (mask & AM_VOL)
+        return (entry_atr & AM_VOL) != 0;
+    return ((entry_atr & (AM_HID | AM_SYS | AM_VOL | AM_DIR)) & ~mask) == 0;
+}
+
+static int search_next(int slot, struct dos_filbuf *buf)
+{
+    FILINFO fno;
+    FRESULT r;
+
+    if (searches[slot].label_pending) {
+        searches[slot].label_pending = 0;
+        memset(&fno, 0, sizeof fno);
+        strcpy(fno.fname, searches[slot].label);
+        fno.fattrib = AM_VOL;
+        fill_filbuf(buf, &fno);
+        return 0;
+    }
+    for (;;) {
+        r = f_findnext(&searches[slot].dj, &fno);
+        if (r != FR_OK)
+            return dos_err(r);
+        if (!fno.fname[0]) {
+            f_closedir(&searches[slot].dj);
+            searches[slot].used = 0;
+            return DOS_ERR_NO_MORE;
+        }
+        if (atr_match(fno.fattrib, searches[slot].atr)) {
+            fill_filbuf(buf, &fno);
+            return 0;
+        }
+    }
+}
+
+static int dos_files(struct dos_filbuf *buf, const char *name, int atr)
+{
+    char dirbuf[160];
+    const char *pattern;
+    int slot, err, idx;
+    FILINFO fno;
+    FRESULT r;
+
+    err = ensure_mounted_path(name);
+    if (err)
+        return err;
+    for (slot = 0; slot < MAX_SEARCHES; slot++)
+        if (!searches[slot].used)
+            break;
+    if (slot >= MAX_SEARCHES)
+        return DOS_ERR_TOO_MANY;
+
+    idx = path_drive_idx(name);
+    if (idx < 0)
+        idx = cur_drive_idx();
+    searches[slot].atr = atr;
+    searches[slot].label_pending = 0;
+    if (atr & AM_VOL) {
+        char drv[3] = { (char)('A' + idx), ':', 0 };
+        DWORD serial;
+        if (f_getlabel(drv, searches[slot].label, &serial) == FR_OK &&
+            searches[slot].label[0])
+            searches[slot].label_pending = 1;
+    }
+
+    pattern = split_path(name, dirbuf);
+    if (!*pattern)
+        pattern = "*";
+    r = f_findfirst(&searches[slot].dj, &fno, dirbuf, pattern);
+    if (r != FR_OK) {
+        if (!searches[slot].label_pending)
+            return dos_err(r);
+        /* label only: set up an exhausted search */
+        memset(&searches[slot].dj, 0, sizeof searches[slot].dj);
+        searches[slot].used = 1;
+        buf->searchatr = (unsigned char)atr;
+        buf->driveno = (unsigned char)(idx + 1);
+        buf->dirsec = SEARCH_MAGIC;
+        buf->dirpos = (unsigned short)slot;
+        return search_next(slot, buf);
+    }
+    searches[slot].used = 1;
+    buf->searchatr = (unsigned char)atr;
+    buf->driveno = (unsigned char)(idx + 1);
+    buf->dirsec = SEARCH_MAGIC;
+    buf->dirpos = (unsigned short)slot;
+
+    if (searches[slot].label_pending)
+        return search_next(slot, buf);
+    if (!fno.fname[0]) {
+        f_closedir(&searches[slot].dj);
+        searches[slot].used = 0;
+        return DOS_ERR_NO_MORE;
+    }
+    if (atr_match(fno.fattrib, atr)) {
+        fill_filbuf(buf, &fno);
+        return 0;
+    }
+    return search_next(slot, buf);
+}
+
+static int dos_nfiles(struct dos_filbuf *buf)
+{
+    int slot;
+    if (buf->dirsec != SEARCH_MAGIC)
+        return DOS_ERR_INVALID_FN;
+    slot = buf->dirpos;
+    if (slot < 0 || slot >= MAX_SEARCHES || !searches[slot].used)
+        return DOS_ERR_NO_MORE;
+    return search_next(slot, buf);
+}
+
+/* ---------- character I/O ---------- */
+
+static int keyin(void)
+{
+    return iocs0(0x00) & 0xFF;    /* IOCS _B_KEYINP */
+}
+
+static int dos_getchar(void)
+{
+    int c = keyin();
+    iocs1(0x20, c);            /* IOCS _B_PUTC: echo */
+    return c;
+}
+
+/* ---------- memory management and _EXEC ---------- */
+
+/* Memory region for _MALLOC and child programs: from the end of
+ * the shell image to below the shell stack (top $80000).  Blocks
+ * carry a 16-byte Human68k-style header (MCB: prev, parent/owner,
+ * block end, next); the usable area follows it.  For a program
+ * block the PSP is at MCB+16 and the image at MCB+256. */
+extern char _end;            /* end of shell BSS */
+#define MEM_END        0x78000
+
+struct mcb {
+    struct mcb *prev;
+    void *parent;            /* owner PSP, NULL = free */
+    void *block_end;
+    struct mcb *next;
+};
+
+static struct dos_psp shell_psp;
+/* cur_psp declared above; initialized in dos_init_psp() */
+static int mem_ready;
+static int last_exit_code;
+
+static char *mem_start(void)
+{
+    return (char *)(((unsigned long)&_end + 15) & ~15UL);
+}
+
+static void mem_init(void)
+{
+    struct mcb *m;
+    if (mem_ready)
+        return;
+    mem_ready = 1;
+    m = (struct mcb *)mem_start();
+    m->prev = NULL;
+    m->parent = NULL;
+    m->block_end = (void *)MEM_END;
+    m->next = NULL;
+}
+
+/* allocate a block with at least `size` usable bytes for owner;
+ * returns MCB or NULL.  size < 0: return largest free usable size
+ * encoded as a pointer-sized integer via *out_size instead. */
+static struct mcb *mem_alloc(unsigned long size, void *owner)
+{
+    struct mcb *m, *best = NULL;
+    unsigned long need = (size + 16 + 15) & ~15UL;
+
+    mem_init();
+    for (m = (struct mcb *)mem_start(); m; m = m->next) {
+        unsigned long avail = (char *)m->block_end - (char *)m;
+        if (!m->parent && avail >= need &&
+            (!best || avail < (unsigned long)((char *)best->block_end - (char *)best)))
+            best = m;
+    }
+    if (!best)
+        return NULL;
+    if ((unsigned long)((char *)best->block_end - (char *)best) > need + 32) {
+        struct mcb *rest = (struct mcb *)((char *)best + need);
+        rest->prev = best;
+        rest->parent = NULL;
+        rest->block_end = best->block_end;
+        rest->next = best->next;
+        if (rest->next)
+            rest->next->prev = rest;
+        best->next = rest;
+        best->block_end = rest;
+    }
+    best->parent = owner;
+    return best;
+}
+
+static unsigned long mem_largest_free(void)
+{
+    struct mcb *m;
+    unsigned long best = 0;
+    mem_init();
+    for (m = (struct mcb *)mem_start(); m; m = m->next) {
+        if (!m->parent) {
+            unsigned long avail =
+                (char *)m->block_end - (char *)m - 16;
+            if (avail > best)
+                best = avail;
+        }
+    }
+    return best;
+}
+
+static void mem_coalesce(struct mcb *m)
+{
+    if (m->next && !m->next->parent &&
+        (char *)m->block_end == (char *)m->next) {
+        m->block_end = m->next->block_end;
+        m->next = m->next->next;
+        if (m->next)
+            m->next->prev = m;
+    }
+    if (m->prev && !m->prev->parent &&
+        (char *)m->prev->block_end == (char *)m) {
+        m->prev->block_end = m->block_end;
+        m->prev->next = m->next;
+        if (m->next)
+            m->next->prev = m->prev;
+    }
+}
+
+/* find MCB for a usable-area pointer, or NULL */
+static struct mcb *mem_find(void *ptr)
+{
+    struct mcb *m;
+    mem_init();
+    for (m = (struct mcb *)mem_start(); m; m = m->next)
+        if ((char *)m + 16 == (char *)ptr)
+            return m;
+    return NULL;
+}
+
+static int mem_free(void *ptr)
+{
+    struct mcb *m = mem_find(ptr);
+    if (!m || !m->parent)
+        return DOS_ERR_INVALID_FN;
+    m->parent = NULL;
+    mem_coalesce(m);
+    return 0;
+}
+
+static int mem_setblock(void *ptr, unsigned long size)
+{
+    struct mcb *m = mem_find(ptr);
+    unsigned long need = (size + 16 + 15) & ~15UL;
+    unsigned long cur;
+
+    if (!m)
+        return DOS_ERR_INVALID_FN;
+    cur = (char *)m->block_end - (char *)m;
+    if (need <= cur) {
+        if (cur > need + 32) {
+            struct mcb *rest = (struct mcb *)((char *)m + need);
+            rest->prev = m;
+            rest->parent = NULL;
+            rest->block_end = m->block_end;
+            rest->next = m->next;
+            if (rest->next)
+                rest->next->prev = rest;
+            m->next = rest;
+            m->block_end = rest;
+            mem_coalesce(rest);
+        }
+        return 0;
+    }
+    /* grow into adjacent free block */
+    if (m->next && !m->next->parent &&
+        (char *)m->block_end == (char *)m->next &&
+        (char *)m->next->block_end - (char *)m >= (long)need) {
+        void *end = m->next->block_end;
+        struct mcb *next = m->next->next;
+        m->block_end = end;
+        m->next = next;
+        if (next)
+            next->prev = m;
+        /* shrink back to exact need, releasing the tail */
+        return mem_setblock(ptr, size);
+    }
+    return DOS_ERR_DENIED;    /* cannot grow: out of memory */
+}
+
+static void mem_free_owner(void *owner)
+{
+    struct mcb *m;
+    mem_init();
+    for (m = (struct mcb *)mem_start(); m; ) {
+        struct mcb *next = m->next;
+        if (m->parent == owner) {
+            m->parent = NULL;
+            mem_coalesce(m);
+        }
+        m = next;
+    }
+}
+
+/* ---------- program loading (_EXEC) ---------- */
+
+struct xheader {
+    char magic[2];            /* "HU" */
+    unsigned short reserved;
+    unsigned long base;        /* base address */
+    unsigned long entry;        /* entry offset from base */
+    unsigned long text_size;
+    unsigned long data_size;
+    unsigned long bss_size;
+    unsigned long reloc_size;
+    unsigned long sym_size;
+};
+
+static unsigned long get_be32(const unsigned char *p)
+{
+    return ((unsigned long)p[0] << 24) | ((unsigned long)p[1] << 16) |
+           ((unsigned long)p[2] << 8) | p[3];
+}
+
+/* loaded-but-not-executed program (_LOAD), for _EXECONLY */
+#define MAX_LOADED    4
+static struct {
+    struct mcb *mcb;
+    void *entry;
+    void *a1;            /* program end (BSS end) */
+    char *env;
+    struct dos_comline *comline;
+} loaded[MAX_LOADED];
+
+struct exec_ctx {
+    long regs[11];            /* d2-d7, a2-a6 */
+    void *sp;
+    void *pc;
+};
+
+int exec_enter(struct exec_ctx *ctx, void *entry, void *usp, void *ssp,
+           void *a0, void *a1, void *a2, void *a3);
+void exec_exit(struct exec_ctx *ctx, int code);
+
+#define MAX_EXEC_DEPTH    4
+static struct {
+    struct exec_ctx ctx;
+    struct dos_psp *child_psp;
+    struct dos_psp *saved_psp;
+    unsigned long vectors[256];
+} exec_stack[MAX_EXEC_DEPTH];
+static int exec_depth;
+
+/* read exactly len bytes from fil at current position */
+static int read_exact(FIL *fil, void *buf, unsigned long len)
+{
+    unsigned char *p = buf;
+    while (len > 0) {
+        UINT br;
+        unsigned long chunk = len > 8192 ? 8192 : len;
+        if (f_read(fil, p, (UINT)chunk, &br) != FR_OK || br == 0)
+            return -1;
+        p += br;
+        len -= br;
+    }
+    return 0;
+}
+
+/* load an .X file into a fresh memory block; on success returns
+ * slot index in loaded[] or negative DOS error.  If loadaddr is
+ * non-NULL (mode 3), load there instead without PSP/block. */
+static int load_program(const char *file,
+            const struct dos_comline *cmdline,
+            const char *envptr,
+            void *loadaddr, unsigned long limit)
+{
+    FIL fil;
+    unsigned char hdrbuf[64];
+    struct xheader hdr;
+    unsigned long image_size, block_size;
+    struct mcb *mcb = NULL;
+    struct dos_psp *psp = NULL;
+    char *prog, *bss_end;
+    int slot = -1, i, err;
+    FRESULT r;
+
+    err = ensure_mounted_path(file);
+    if (err)
+        return err;
+    r = f_open(&fil, file, FA_READ);
+    if (r != FR_OK)
+        return dos_err(r);
+    if (read_exact(&fil, hdrbuf, 64) < 0 ||
+        hdrbuf[0] != 'H' || hdrbuf[1] != 'U') {
+        f_close(&fil);
+        return DOS_ERR_INVALID_FN;    /* not an .X file */
+    }
+    hdr.base = get_be32(hdrbuf + 4);
+    hdr.entry = get_be32(hdrbuf + 8);
+    hdr.text_size = get_be32(hdrbuf + 12);
+    hdr.data_size = get_be32(hdrbuf + 16);
+    hdr.bss_size = get_be32(hdrbuf + 20);
+    hdr.reloc_size = get_be32(hdrbuf + 24);
+    hdr.sym_size = get_be32(hdrbuf + 28);
+    image_size = hdr.text_size + hdr.data_size;
+    if (image_size > 0x100000 || hdr.bss_size > 0x100000 ||
+        hdr.entry >= image_size) {
+        f_close(&fil);
+        return DOS_ERR_INVALID_FN;
+    }
+
+    if (loadaddr) {
+        prog = loadaddr;
+        if (limit && image_size + hdr.bss_size > limit) {
+            f_close(&fil);
+            return DOS_ERR_DENIED;
+        }
+    } else {
+        for (i = 0; i < MAX_LOADED; i++)
+            if (!loaded[i].mcb) {
+                slot = i;
+                break;
+            }
+        if (slot < 0) {
+            f_close(&fil);
+            return DOS_ERR_TOO_MANY;
+        }
+        /* block: MCB+PSP (256) + image + BSS + stack/heap room
+         * (elf2x68k crt0 defaults: 32KB stack + 64KB heap) */
+        block_size = 256 + image_size + hdr.bss_size + 0x20000;
+        mcb = mem_alloc(block_size - 16, (void *)-1);
+        if (!mcb) {
+            block_size = 256 + image_size + hdr.bss_size + 0x10000;
+            mcb = mem_alloc(block_size - 16, (void *)-1);
+        }
+        if (!mcb) {
+            block_size = 256 + image_size + hdr.bss_size + 0x4000;
+            mcb = mem_alloc(block_size - 16, (void *)-1);
+        }
+        if (!mcb) {
+            f_close(&fil);
+            return DOS_ERR_DENIED;    /* out of memory */
+        }
+        psp = (struct dos_psp *)((char *)mcb + 16);
+        mcb->parent = psp;    /* owned by the child itself */
+        prog = (char *)mcb + 256;
+    }
+
+    if (read_exact(&fil, prog, image_size) < 0) {
+        f_close(&fil);
+        if (mcb)
+            mem_free(psp);
+        return DOS_ERR_DRIVE_NOT_READY;
+    }
+    bss_end = prog + image_size + hdr.bss_size;
+    memset(prog + image_size, 0, hdr.bss_size);
+
+    /* relocation: word deltas, 1 = long delta follows */
+    {
+        unsigned long addr = (unsigned long)prog;
+        unsigned long left = hdr.reloc_size;
+        long delta_base = (long)prog - (long)hdr.base;
+        unsigned char buf[1024];
+        unsigned long pos = 0, avail = 0;
+        int fail = 0;
+
+        while (left > 0 && !fail) {
+            unsigned long w, delta;
+            int k;
+            /* read one word (streaming) */
+            w = 0;
+            for (k = 0; k < 2; k++) {
+                if (pos >= avail) {
+                    UINT br;
+                    unsigned long chunk =
+                        left > sizeof buf ?
+                        sizeof buf : left;
+                    if (f_read(&fil, buf, (UINT)chunk,
+                           &br) != FR_OK || br == 0) {
+                        fail = 1;
+                        break;
+                    }
+                    avail = br;
+                    pos = 0;
+                }
+                w = (w << 8) | buf[pos++];
+                left--;
+            }
+            if (fail)
+                break;
+            if (w == 1) {
+                delta = 0;
+                for (k = 0; k < 4; k++) {
+                    if (pos >= avail) {
+                        UINT br;
+                        unsigned long chunk =
+                            left > sizeof buf ?
+                            sizeof buf : left;
+                        if (f_read(&fil, buf,
+                               (UINT)chunk, &br) !=
+                            FR_OK || br == 0) {
+                            fail = 1;
+                            break;
+                        }
+                        avail = br;
+                        pos = 0;
+                    }
+                    delta = (delta << 8) | buf[pos++];
+                    left--;
+                }
+                if (fail)
+                    break;
+            } else
+                delta = w;
+            addr += delta;
+            *(unsigned long *)addr += delta_base;
+        }
+        if (fail) {
+            f_close(&fil);
+            if (mcb)
+                mem_free(psp);
+            return DOS_ERR_DRIVE_NOT_READY;
+        }
+    }
+    f_close(&fil);
+
+    if (loadaddr)
+        return (int)(prog + hdr.entry);
+
+    /* PSP setup */
+    memset(psp, 0, sizeof *psp);
+    {
+        /* command line and environment copies, owned by child */
+        struct mcb *cm = mem_alloc(256, psp);
+        struct mcb *em;
+        const char *env_src = envptr;
+        static const char default_env[] = "PATH=A:\\\0\0";
+        unsigned long env_len = 0;
+
+        if (!env_src)
+            env_src = default_env;
+        while (env_len < 4096 &&
+               !(env_src[env_len] == 0 && env_src[env_len + 1] == 0))
+            env_len++;
+        env_len += 2;
+        em = mem_alloc(env_len, psp);
+        if (!cm || !em) {
+            if (cm)
+                mem_free((char *)cm + 16);
+            if (em)
+                mem_free((char *)em + 16);
+            mem_free(psp);
+            return DOS_ERR_DENIED;
+        }
+        loaded[slot].comline =
+            (struct dos_comline *)((char *)cm + 16);
+        if (cmdline)
+            memcpy(loaded[slot].comline, cmdline, 256);
+        else
+            memset(loaded[slot].comline, 0, 256);
+        loaded[slot].env = (char *)em + 16;
+        memcpy(loaded[slot].env, env_src, env_len);
+    }
+    psp->env = loaded[slot].env;
+    psp->comline = loaded[slot].comline;
+    for (i = 0; i < 12; i++)
+        psp->handle[i] = i < 5 ? (unsigned char)i : 0xFF;
+    psp->bss = prog + image_size;
+    psp->heap = bss_end;
+    psp->stack = (char *)mcb->block_end - 0x2000;
+    psp->usp = psp->stack;
+    psp->ssp = mcb->block_end;
+    psp->sr = 0;
+    strncpy(psp->exe_path, file, sizeof psp->exe_path - 1);
+    {
+        const char *base = file;
+        const char *p;
+        for (p = file; *p; p++)
+            if (*p == '/' || *p == '\\' || *p == ':')
+                base = p + 1;
+        strncpy(psp->exe_name, base, sizeof psp->exe_name - 1);
+    }
+
+    loaded[slot].mcb = mcb;
+    loaded[slot].entry = prog + hdr.entry;
+    loaded[slot].a1 = bss_end;
+    return slot;
+}
+
+/* run a loaded program; returns its exit code */
+static int run_loaded(int slot)
+{
+    struct mcb *mcb = loaded[slot].mcb;
+    struct dos_psp *psp = (struct dos_psp *)((char *)mcb + 16);
+    int depth = exec_depth;
+    int code, i;
+
+    if (depth >= MAX_EXEC_DEPTH)
+        return DOS_ERR_TOO_MANY;
+    exec_stack[depth].child_psp = psp;
+    exec_stack[depth].saved_psp = cur_psp;
+    memcpy(exec_stack[depth].vectors, (void *)0, 256 * 4);
+    cur_psp = psp;
+    exec_depth = depth + 1;
+
+    code = exec_enter(&exec_stack[depth].ctx, loaded[slot].entry,
+              psp->usp, psp->ssp,
+              mcb, loaded[slot].a1,
+              loaded[slot].comline, loaded[slot].env);
+
+    /* child exited via _EXIT/_EXIT2 (cleanup done there);
+     * restore vectors and current PSP here */
+    memcpy((void *)0, exec_stack[depth].vectors, 256 * 4);
+    cur_psp = exec_stack[depth].saved_psp;
+    exec_depth = depth;
+    last_exit_code = code;
+    loaded[slot].mcb = NULL;
+    for (i = 0; i < MAX_HANDLES; i++)
+        if (handles[i].used && handles[i].owner == psp) {
+            f_close(&handles[i].fil);
+            handles[i].used = 0;
+        }
+    mem_free_owner(psp);
+    return code;
+}
+
+/* _EXIT/_EXIT2 from a child: clean up and resume the parent */
+static void child_exit(int code)
+{
+    int depth = exec_depth - 1;
+    struct dos_psp *psp = exec_stack[depth].child_psp;
+    int i;
+
+    for (i = 0; i < MAX_HANDLES; i++)
+        if (handles[i].used && handles[i].owner == psp) {
+            f_close(&handles[i].fil);
+            handles[i].used = 0;
+        }
+    /* Note: vectors/PSP/memory are restored by run_loaded()
+     * after exec_exit resumes it, on the parent's stack. */
+    exec_exit(&exec_stack[depth].ctx, code);
+    for (;;)
+        ;
+}
+
+static int dos_exec(int mode, const void *arg1, const void *arg2,
+            const void *arg3)
+{
+    int slot;
+
+    switch (mode) {
+    case 0:        /* _LOADEXEC: load and execute */
+        slot = load_program(arg1, arg2, arg3, NULL, 0);
+        if (slot < 0)
+            return slot;
+        return run_loaded(slot);
+    case 1:        /* _LOAD: load only, return MCB address */
+        slot = load_program(arg1, arg2, arg3, NULL, 0);
+        if (slot < 0)
+            return slot;
+        return (int)loaded[slot].mcb;
+    case 2: {    /* _PATHCHK: check the file can be found */
+        char path[176];
+        FILINFO fno;
+        if (ensure_mounted_path(arg1) == 0 &&
+            f_stat(arg1, &fno) == FR_OK)
+            return 0;
+        strncpy(path, arg1, sizeof path - 5);
+        path[sizeof path - 5] = 0;
+        strcat(path, ".X");
+        if (ensure_mounted_path(path) == 0 &&
+            f_stat(path, &fno) == FR_OK)
+            return 0;
+        return DOS_ERR_NO_FILE;
+    }
+    case 3:        /* _LOADONLY: load at specified address */
+        return load_program(arg1, NULL, NULL,
+                    (void *)arg2, (unsigned long)arg3);
+    case 4: {    /* _EXECONLY: execute a loaded program */
+        int i;
+        for (i = 0; i < MAX_LOADED; i++)
+            if (loaded[i].mcb &&
+                (void *)loaded[i].mcb == arg1)
+                return run_loaded(i);
+        return DOS_ERR_INVALID_FN;
+    }
+    default:
+        return DOS_ERR_INVALID_FN;
+    }
+}
+
+/* ---------- dispatch ---------- */
+
+/* argument accessors: first argument at lowest address */
+#define ARG_W(off)    (*(const short *)((const char *)args + (off)))
+#define ARG_L(off)    (*(const long *)((const char *)args + (off)))
+#define ARG_P(off)    ((void *)ARG_L(off))
+
+int dos_dispatch(int fn, const void *args, unsigned short *frame)
+{
+    int err, idx;
+    FRESULT r;
+
+    if (!cur_psp)
+        cur_psp = &shell_psp;
+
+    switch (fn) {
+    /* ----- character I/O ----- */
+    case 0x01:    /* _GETCHAR */
+        return dos_getchar();
+    case 0x02:    /* _PUTCHAR */
+        iocs1(0x20, ARG_W(0));
+        return ARG_W(0) & 0xFF;
+    case 0x06:    /* _INPOUT */
+        if (ARG_W(0) == 0x00FF) {
+            if (!iocs0(0x01))    /* _B_KEYSNS */
+                return 0;
+            return keyin();
+        }
+        iocs1(0x20, ARG_W(0));
+        return ARG_W(0) & 0xFF;
+    case 0x07:    /* _INKEY */
+    case 0x08:    /* _GETC */
+        return keyin();
+    case 0x09:    /* _PRINT */
+        iocs_a1(0x21, ARG_P(0));    /* IOCS _B_PRINT */
+        return 0;
+    case 0x0B:    /* _KEYSNS */
+        return iocs0(0x01) ? 0xFF : 0;
+    case 0x0C:    /* _KFLUSH */
+        while (iocs0(0x01))
+            iocs0(0x00);
+        if (ARG_W(0) == 0x01)
+            return dos_getchar();
+        if (ARG_W(0) == 0x07 || ARG_W(0) == 0x08)
+            return keyin();
+        return 0;
+
+    /* ----- drive / misc ----- */
+    case 0x00:    /* _EXIT */
+        if (exec_depth > 0)
+            child_exit(0);
+        for (;;)    /* shell itself: nowhere to return to */
+            ;
+    case 0x4C:    /* _EXIT2 */
+        if (exec_depth > 0)
+            child_exit(ARG_W(0) & 0xFF);
+        for (;;)
+            ;
+    case 0x4D:    /* _WAIT */
+        return last_exit_code;
+    case 0x0D:    /* _FFLUSH */
+        for (idx = 0; idx < MAX_HANDLES; idx++)
+            if (handles[idx].used)
+                f_sync(&handles[idx].fil);
+        return 0;
+    case 0x0E:    /* _CHGDRV: 0=A, 1=B; returns number of drives */
+        idx = ARG_W(0);
+        if (idx < 0 || idx > 1)
+            return DOS_ERR_INVALID_DRIVE;
+        if (idx == 1)
+            mounted[1] = 0;    /* B: disk may have been changed */
+        err = ensure_mounted_idx(idx);
+        if (err)
+            return err;
+        {
+            char drv[3] = { (char)('A' + idx), ':', 0 };
+            r = f_chdrive(drv);
+            if (r != FR_OK)
+                return dos_err(r);
+        }
+        return 2;
+    case 0x19:    /* _CURDRV */
+        return cur_drive_idx();
+    case 0x2A:    /* _GETDATE */
+        return (int)(get_fattime() >> 16);
+    case 0x2C:    /* _GETTIME */
+        return (int)(get_fattime() & 0xFFFF);
+    case 0x30:    /* _VERNUM */
+        return 0x0001;
+    case 0x36: {    /* _DSKFRE: drv 0=current,1=A,2=B */
+        struct dos_freeinf *buf = ARG_P(2);
+        DWORD nclst;
+        FATFS *fsp;
+        char drv[3];
+        idx = ARG_W(0) == 0 ? cur_drive_idx() : ARG_W(0) - 1;
+        err = ensure_mounted_idx(idx);
+        if (err)
+            return err;
+        drv[0] = (char)('A' + idx);
+        drv[1] = ':';
+        drv[2] = 0;
+        r = f_getfree(drv, &nclst, &fsp);
+        if (r != FR_OK)
+            return dos_err(r);
+        buf->free = (unsigned short)(nclst > 0xFFFF ? 0xFFFF : nclst);
+        buf->max = (unsigned short)(fsp->n_fatent - 2 > 0xFFFF ?
+                        0xFFFF : fsp->n_fatent - 2);
+        buf->sec = (unsigned short)fsp->csize;
+        buf->byte = 1024;
+        return 0;
+    }
+
+    /* ----- file I/O ----- */
+    case 0x39:    /* _MKDIR */
+        err = ensure_mounted_path(ARG_P(0));
+        if (err)
+            return err;
+        return dos_err(f_mkdir(ARG_P(0)));
+    case 0x3A:    /* _RMDIR */
+        err = ensure_mounted_path(ARG_P(0));
+        if (err)
+            return err;
+        {
+            FILINFO fno;
+            r = f_stat(ARG_P(0), &fno);
+            if (r != FR_OK)
+                return dos_err(r);
+            if (!(fno.fattrib & AM_DIR))
+                return DOS_ERR_DENIED;
+        }
+        return dos_err(f_unlink(ARG_P(0)));
+    case 0x3B:    /* _CHDIR */
+        err = ensure_mounted_path(ARG_P(0));
+        if (err)
+            return err;
+        return dos_err(f_chdir(ARG_P(0)));
+    case 0x3C:    /* _CREATE */
+        if (ARG_W(4) & (AM_VOL | AM_DIR))
+            return DOS_ERR_DENIED;
+        return open_common(ARG_P(0), FA_WRITE | FA_CREATE_ALWAYS);
+    case 0x8B:    /* _NEWFILE */
+        if (ARG_W(4) & (AM_VOL | AM_DIR))
+            return DOS_ERR_DENIED;
+        return open_common(ARG_P(0), FA_WRITE | FA_CREATE_NEW);
+    case 0x3D: {    /* _OPEN */
+        BYTE mode;
+        switch (ARG_W(4) & 0x0F) {
+        case 0:        mode = FA_READ; break;
+        case 1:        mode = FA_WRITE; break;
+        case 2:        mode = FA_READ | FA_WRITE; break;
+        default:    return DOS_ERR_INVALID_MODE;
+        }
+        return open_common(ARG_P(0), mode);
+    }
+    case 0x3E:    /* _CLOSE */
+        idx = handle_idx(ARG_W(0));
+        if (idx < 0)
+            return DOS_ERR_BAD_HANDLE;
+        r = f_close(&handles[idx].fil);
+        handles[idx].used = 0;
+        return dos_err(r);
+    case 0x3F: {    /* _READ */
+        UINT br;
+        if (ARG_W(0) == 0) {    /* stdin */
+            char *buf = ARG_P(2);
+            int len = ARG_L(6), n = 0;
+            while (n < len) {
+                int c = keyin();
+                buf[n++] = (char)c;
+                if (c == '\r' || c == '\n')
+                    break;
+            }
+            return n;
+        }
+        idx = handle_idx(ARG_W(0));
+        if (idx < 0)
+            return DOS_ERR_BAD_HANDLE;
+        r = f_read(&handles[idx].fil, ARG_P(2), (UINT)ARG_L(6), &br);
+        if (r != FR_OK)
+            return dos_err(r);
+        return (int)br;
+    }
+    case 0x40: {    /* _WRITE */
+        UINT bw;
+        if (ARG_W(0) == 1 || ARG_W(0) == 2) {    /* stdout/stderr */
+            const char *buf = ARG_P(2);
+            int len = ARG_L(6), i;
+            for (i = 0; i < len; i++)
+                iocs1(0x20, (unsigned char)buf[i]);
+            return len;
+        }
+        idx = handle_idx(ARG_W(0));
+        if (idx < 0)
+            return DOS_ERR_BAD_HANDLE;
+        r = f_write(&handles[idx].fil, ARG_P(2), (UINT)ARG_L(6), &bw);
+        if (r != FR_OK)
+            return dos_err(r);
+        if (bw < (UINT)ARG_L(6))
+            return DOS_ERR_DISK_FULL;
+        return (int)bw;
+    }
+    case 0x41:    /* _DELETE */
+        err = ensure_mounted_path(ARG_P(0));
+        if (err)
+            return err;
+        return dos_err(f_unlink(ARG_P(0)));
+    case 0x42: {    /* _SEEK */
+        FSIZE_t pos;
+        idx = handle_idx(ARG_W(0));
+        if (idx < 0)
+            return DOS_ERR_BAD_HANDLE;
+        switch (ARG_W(6)) {
+        case 0:    pos = (FSIZE_t)ARG_L(2); break;
+        case 1:    pos = f_tell(&handles[idx].fil) + ARG_L(2); break;
+        case 2:    pos = f_size(&handles[idx].fil) + ARG_L(2); break;
+        default: return DOS_ERR_INVALID_FN;
+        }
+        if ((long)pos < 0)
+            return DOS_ERR_SEEK;
+        r = f_lseek(&handles[idx].fil, pos);
+        if (r != FR_OK)
+            return DOS_ERR_SEEK;
+        return (int)f_tell(&handles[idx].fil);
+    }
+    case 0x43: {    /* _CHMOD: atr -1 = get */
+        FILINFO fno;
+        err = ensure_mounted_path(ARG_P(0));
+        if (err)
+            return err;
+        if (ARG_W(4) < 0) {
+            r = f_stat(ARG_P(0), &fno);
+            if (r != FR_OK)
+                return dos_err(r);
+            return fno.fattrib;
+        }
+        r = f_chmod(ARG_P(0), (BYTE)ARG_W(4),
+                AM_RDO | AM_HID | AM_SYS | AM_ARC);
+        if (r != FR_OK)
+            return dos_err(r);
+        return ARG_W(4);
+    }
+    case 0x47: {    /* _CURDIR: drv 0=current,1=A,2=B */
+        char *buf = ARG_P(2);
+        char cwd[160];
+        int cur, i;
+        idx = ARG_W(0) == 0 ? cur_drive_idx() : ARG_W(0) - 1;
+        err = ensure_mounted_idx(idx);
+        if (err)
+            return err;
+        cur = cur_drive_idx();
+        if (idx != cur) {
+            char drv[3] = { (char)('A' + idx), ':', 0 };
+            f_chdrive(drv);
+        }
+        r = f_getcwd(cwd, sizeof cwd);
+        if (idx != cur) {
+            char drv[3] = { (char)('A' + cur), ':', 0 };
+            f_chdrive(drv);
+        }
+        if (r != FR_OK)
+            return dos_err(r);
+        /* "A:/DOCS" -> "DOCS", "A:/" -> "" (Human68k form) */
+        {
+            const char *p = cwd;
+            if (p[1] == ':')
+                p += 2;
+            if (*p == '/' || *p == '\\')
+                p++;
+            strcpy(buf, p);
+        }
+        for (i = 0; buf[i]; i++)
+            if (buf[i] == '/')
+                buf[i] = '\\';
+        return 0;
+    }
+    case 0x4E:    /* _FILES */
+        return dos_files(ARG_P(0), ARG_P(4), ARG_W(8));
+    case 0x4F:    /* _NFILES */
+        return dos_nfiles(ARG_P(0));
+    case 0x86:    /* _RENAME */
+        err = ensure_mounted_path(ARG_P(0));
+        if (err)
+            return err;
+        return dos_err(f_rename(ARG_P(0), ARG_P(4)));
+    case 0x87: {    /* _FILEDATE: datetime -1 = get */
+        FILINFO fno;
+        idx = handle_idx(ARG_W(0));
+        if (idx < 0)
+            return DOS_ERR_BAD_HANDLE;
+        if (ARG_L(2) < 0) {
+            r = f_stat(handles[idx].name, &fno);
+            if (r != FR_OK)
+                return dos_err(r);
+            return ((int)fno.fdate << 16) | fno.ftime;
+        }
+        memset(&fno, 0, sizeof fno);
+        fno.fdate = (WORD)(ARG_L(2) >> 16);
+        fno.ftime = (WORD)ARG_L(2);
+        return dos_err(f_utime(handles[idx].name, &fno));
+    }
+    /* ----- memory / exec / process ----- */
+    case 0x20:    /* _SUPER: 0=enter supervisor, else return to user */
+        if (ARG_L(0) == 0) {
+            frame[0] |= 0x2000;    /* SR S bit */
+            return (int)(frame + 3); /* SSP after frame */
+        }
+        frame[0] &= ~0x2000;
+        __asm__ __volatile__("move %0,%%usp"
+                     : : "a"((void *)ARG_L(0)));
+        return 0;
+    case 0x25: {    /* _INTVCS: set interrupt vector */
+        unsigned long *vec = (unsigned long *)0;
+        unsigned long old;
+        if (ARG_W(0) < 0 || ARG_W(0) > 255)
+            return DOS_ERR_INVALID_FN;
+        old = vec[ARG_W(0)];
+        vec[ARG_W(0)] = (unsigned long)ARG_P(2);
+        return (int)old;
+    }
+    case 0x35: {    /* _INTVCG: get interrupt vector */
+        unsigned long *vec = (unsigned long *)0;
+        if (ARG_W(0) < 0 || ARG_W(0) > 255)
+            return DOS_ERR_INVALID_FN;
+        return (int)vec[ARG_W(0)];
+    }
+    case 0x48: {    /* _MALLOC: -1 = largest free block size */
+        struct mcb *m;
+        if (ARG_L(0) < 0)
+            return (int)mem_largest_free();
+        m = mem_alloc((unsigned long)ARG_L(0), cur_psp);
+        if (!m)
+            return DOS_ERR_DENIED;
+        return (int)((char *)m + 16);
+    }
+    case 0x49:    /* _MFREE */
+        return mem_free(ARG_P(0));
+    case 0x4A:    /* _SETBLOCK */
+        if (ARG_L(4) < 0)
+            return DOS_ERR_INVALID_FN;
+        return mem_setblock(ARG_P(0), (unsigned long)ARG_L(4));
+    case 0x4B:    /* _EXEC */
+        if (ARG_W(0) == 4)
+            return dos_exec(4, ARG_P(2), NULL, NULL);
+        return dos_exec(ARG_W(0), ARG_P(2), ARG_P(6), ARG_P(10));
+    case 0x80:    /* _SETPDB */
+        cur_psp = ARG_P(0);
+        return 0;
+    case 0x81:    /* _GETPDB */
+        return (int)cur_psp;
+    case 0xF0:    /* _EXITVC */
+    case 0xF1:    /* _CTRLVC */
+    case 0xF2: {    /* _ERRVC */
+        void **field = fn == 0xF0 ? &cur_psp->exit :
+                   fn == 0xF1 ? &cur_psp->ctrlc :
+                        &cur_psp->errexit;
+        void *old = *field;
+        if (ARG_L(0) != -1)
+            *field = ARG_P(0);
+        return (int)old;
+    }
+
+    /* ----- misc character/file helpers ----- */
+    case 0x0A: {    /* _GETS: line input with echo */
+        struct {
+            unsigned char max;
+            unsigned char length;
+            char buffer[256];
+        } *inp = ARG_P(0);
+        int n = 0;
+        while (n < inp->max - 1) {
+            int ch = keyin();
+            if (ch == '\r' || ch == '\n')
+                break;
+            if (ch == 0x08 || ch == 0x7F) {
+                if (n > 0) {
+                    n--;
+                    iocs1(0x20, '\b');
+                    iocs1(0x20, ' ');
+                    iocs1(0x20, '\b');
+                }
+                continue;
+            }
+            inp->buffer[n++] = (char)ch;
+            iocs1(0x20, ch);
+        }
+        inp->buffer[n] = 0;
+        inp->length = (unsigned char)n;
+        iocs1(0x20, '\r');
+        iocs1(0x20, '\n');
+        return n;
+    }
+    case 0x10:    /* _CONSNS */
+    case 0x12:    /* _CINSNS */
+    case 0x13:    /* _COUTSNS */
+    case 0x11:    /* _PRNSNS */
+        return 0xFF;
+    case 0x1B: {    /* _FGETC */
+        unsigned char ch;
+        int r;
+        if (ARG_W(0) == 0)
+            return keyin();
+        idx = handle_idx(ARG_W(0));
+        if (idx < 0)
+            return DOS_ERR_BAD_HANDLE;
+        {
+            UINT br;
+            r = f_read(&handles[idx].fil, &ch, 1, &br);
+            if (r != FR_OK)
+                return dos_err(r);
+            return br ? ch : -1;
+        }
+    }
+    case 0x1C: {    /* _FGETS */
+        struct {
+            unsigned char max;
+            unsigned char length;
+            char buffer[256];
+        } *inp = ARG_P(0);
+        int n = 0;
+        idx = handle_idx(ARG_W(4));
+        if (idx < 0 && ARG_W(4) != 0)
+            return DOS_ERR_BAD_HANDLE;
+        while (n < inp->max - 1) {
+            int ch;
+            if (ARG_W(4) == 0) {
+                ch = keyin();
+            } else {
+                unsigned char c1;
+                UINT br;
+                if (f_read(&handles[idx].fil, &c1, 1, &br) !=
+                    FR_OK || br == 0)
+                    break;
+                ch = c1;
+            }
+            inp->buffer[n++] = (char)ch;
+            if (ch == '\n')
+                break;
+        }
+        inp->buffer[n] = 0;
+        inp->length = (unsigned char)n;
+        return n;
+    }
+    case 0x1D: {    /* _FPUTC: (code, handle) */
+        unsigned char ch = (unsigned char)ARG_W(0);
+        UINT bw;
+        if (ARG_W(2) == 1 || ARG_W(2) == 2) {
+            iocs1(0x20, ch);
+            return ch;
+        }
+        idx = handle_idx(ARG_W(2));
+        if (idx < 0)
+            return DOS_ERR_BAD_HANDLE;
+        r = f_write(&handles[idx].fil, &ch, 1, &bw);
+        return r == FR_OK ? ch : dos_err(r);
+    }
+    case 0x1E: {    /* _FPUTS: (string, handle) */
+        const char *s = ARG_P(0);
+        int len = (int)strlen(s);
+        UINT bw;
+        if (ARG_W(4) == 1 || ARG_W(4) == 2) {
+            iocs_a1(0x21, s);
+            return len;
+        }
+        idx = handle_idx(ARG_W(4));
+        if (idx < 0)
+            return DOS_ERR_BAD_HANDLE;
+        r = f_write(&handles[idx].fil, s, (UINT)len, &bw);
+        return r == FR_OK ? (int)bw : dos_err(r);
+    }
+    case 0x1F:    /* _ALLCLOSE */
+        for (idx = 0; idx < MAX_HANDLES; idx++)
+            if (handles[idx].used &&
+                handles[idx].owner == cur_psp) {
+                f_close(&handles[idx].fil);
+                handles[idx].used = 0;
+            }
+        return 0;
+    case 0x33:    /* _BREAKCK */
+        return 0;
+    case 0x44: {    /* _IOCTRL */
+        switch (ARG_W(0)) {
+        case 0:    /* get device info */
+            switch (ARG_W(2)) {
+            case 0:    return 0x81;    /* stdin: char device */
+            case 1:
+            case 2:    return 0x82;    /* stdout/stderr */
+            case 3:
+            case 4:    return 0x80;    /* aux/prn */
+            default:
+                idx = handle_idx(ARG_W(2));
+                if (idx < 0)
+                    return DOS_ERR_BAD_HANDLE;
+                return 0;    /* regular file, drive A */
+            }
+        case 1:    /* set device info */
+            return 0;
+        default:
+            return DOS_ERR_IOCTRL;
+        }
+    }
+    default:
+        return DOS_ERR_INVALID_FN;
+    }
+}

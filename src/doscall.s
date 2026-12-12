@@ -1,0 +1,82 @@
+| Halfling68k DOS-call entry: F-line exception handler, Human68k style.
+|
+| Human68k DOS calls are F-line instructions ($FFxx, xx = function
+| number) trapped by the F-line exception handler.  This stub
+| extracts the function number and the caller's argument pointer,
+| then calls the C dispatcher dos_dispatch() in dos.c, which
+| implements character I/O (via IOCS) and file I/O (via FatFs).
+|
+| Contract, as in Human68k: arguments on the caller's stack (USP
+| for user-mode callers, SSP for supervisor-mode callers), first
+| argument at the lowest address, caller cleans up, result in D0,
+| all other registers preserved.
+
+    .text
+    .globl    dos_install
+    .globl    dos_handler
+    .globl    exec_enter
+    .globl    exec_exit
+
+dos_install:
+    move.l    #dos_handler, 0x2C.w    | F-line exception vector (11)
+    rts
+
+dos_handler:
+    movem.l    %d1-%d7/%a0-%a6, %sp@-
+    | exception frame is now at 56(%sp) (14 registers saved): SR.w, PC.l
+    movea.l    58(%sp), %a0        | PC of the F-line instruction
+    move.w    (%a0)+, %d0        | opcode $FFxx
+    move.l    %a0, 58(%sp)        | return to instruction after it
+    andi.l    #0x00FF, %d0        | function number (clear all of D0)
+    | argument pointer: supervisor caller -> args above the frame,
+    | user caller -> USP
+    move.w    56(%sp), %d1
+    btst    #13, %d1        | SR S bit
+    beq    1f
+    lea    62(%sp), %a1
+    bra    2f
+1:    move    %usp, %a1
+2:    lea    56(%sp), %a0        | exception frame (for _SUPER)
+    move.l    %a0, %sp@-        | frame
+    move.l    %a1, %sp@-        | args
+    move.l    %d0, %sp@-        | function number
+    jsr    dos_dispatch
+    lea    12(%sp), %sp
+    movem.l    %sp@+, %d1-%d7/%a0-%a6
+    rte
+
+| exec_enter(ctx, entry, usp, ssp, a0, a1, a2, a3)
+| Save the caller's callee-saved registers, stack pointer and
+| return address into ctx (struct exec_ctx in dos.c), then jump
+| to the child program in user mode with its own USP/SSP and
+| entry registers A0-A3.  Does not return normally; the child's
+| _EXIT/_EXIT2 calls exec_exit(), which resumes here returning
+| the exit code in D0.
+exec_enter:
+    movea.l    4(%sp), %a5        | ctx
+    movem.l    %d2-%d7/%a2-%a6, (%a5)
+    move.l    (%sp), 48(%a5)        | return PC
+    lea    4(%sp), %a0
+    move.l    %a0, 44(%a5)        | SP after return address
+    move.l    8(%sp), %d0        | entry
+    movea.l    12(%sp), %a0        | child USP
+    move    %a0, %usp
+    movea.l    20(%sp), %a0        | child A0 (MCB)
+    movea.l    24(%sp), %a1        | child A1 (program end)
+    movea.l    28(%sp), %a2        | child A2 (command line)
+    movea.l    32(%sp), %a3        | child A3 (environment)
+    movea.l    16(%sp), %sp        | child SSP
+    movea.l    %d0, %a5        | entry address
+    move.w    #0, %sr            | user mode, SP becomes USP
+    jmp    (%a5)
+
+| exec_exit(ctx, code): restore the context saved by exec_enter
+| and return from it with D0 = code.  Called from the _EXIT /
+| _EXIT2 dispatch on the child's supervisor stack.
+exec_exit:
+    movea.l    4(%sp), %a5        | ctx
+    move.l    8(%sp), %d0        | exit code
+    movea.l    48(%a5), %a0        | return PC
+    movea.l    44(%a5), %sp        | restore caller SP
+    movem.l    (%a5), %d2-%d7/%a2-%a6
+    jmp    (%a0)
