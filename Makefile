@@ -18,7 +18,7 @@ LDFLAGS := -m68000 -nostdlib -nostartfiles -specs=x68knodos.specs
 SHELL_OBJS := src/crt0.o src/doscall.o src/dos.o src/shell.o src/console.o src/minilibc.o \
 	      src/diskio_x68k.o fatfs/ff.o
 
-all: halfling68k.xdf halfling.x
+all: halfling68k.xdf
 
 boot/boot.bin: boot/boot.s
 	$(CC) -m68000 -c boot/boot.s -o boot/boot.o
@@ -33,17 +33,17 @@ boot/boot.bin: boot/boot.s
 	@test $$(stat -c%s boot/boot.bin) -eq 1024 || \
 		{ echo "boot.bin is not 1024 bytes"; exit 1; }
 
-shell.elf: $(SHELL_OBJS)
-	$(CC) $(LDFLAGS) -Ttext=0x6800 $(SHELL_OBJS) -lgcc -o shell.elf
-	@$(NM) shell.elf | grep -q '^00006800 T _start$$' || \
+halfling.elf: $(SHELL_OBJS)
+	$(CC) $(LDFLAGS) -Ttext=0x6800 $(SHELL_OBJS) -lgcc -o halfling.elf
+	@$(NM) halfling.elf | grep -q '^00006800 T _start$$' || \
 		{ echo "shell _start is not at 0x6800"; exit 1; }
 
-shell.bin: shell.elf
-	$(OBJCOPY) -O binary shell.elf shell.bin
-	@ls -la shell.bin
+halfling.bin: halfling.elf
+	$(OBJCOPY) -O binary halfling.elf halfling.bin
+	@ls -la halfling.bin
 
-halfling.x: shell.elf
-	$(ELF2X) shell.elf -o $@
+halfling.x: halfling.elf
+	$(ELF2X) halfling.elf -o $@
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -54,11 +54,11 @@ halfling.x: shell.elf
 sample/hello.x: sample/hello.c
 	$(CC) -O2 -Wall -o $@ $<
 
-halfling68k.xdf: boot/boot.bin shell.bin sample/hello.x mkimage.py
-	python3 mkimage.py boot/boot.bin shell.bin halfling68k.xdf
+halfling68k.xdf: boot/boot.bin halfling.bin sample/hello.x mkimage.py
+	python3 mkimage.py boot/boot.bin halfling.bin halfling68k.xdf
 
 clean:
 	rm -f boot/*.o boot/*.elf boot/boot.bin boot/boot.x src/*.o fatfs/*.o \
-	      shell.elf shell.bin shell.x halfling.x halfling68k.xdf sample/hello.x sample/hello.x.elf
+	      halfling.elf halfling.bin halfling.x halfling.x halfling68k.xdf sample/hello.x sample/hello.x.elf
 
 .PHONY: all clean

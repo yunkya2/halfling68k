@@ -1914,7 +1914,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         return 0;
     }
     case 0x4E:    /* _FILES */
-        return dos_files(norm_path(ARG_P(0)), ARG_P(4), ARG_W(8));
+        return dos_files(ARG_P(0), norm_path(ARG_P(4)), ARG_W(8));
     case 0x4F:    /* _NFILES */
         return dos_nfiles(ARG_P(0));
     case 0x56:    /* _RENAME (v2 numbering) */

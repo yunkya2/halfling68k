@@ -74,7 +74,7 @@ def main():
     parser.add_argument("output", type=Path, help="output XDF file")
     base = Path(__file__).resolve().parent
     parser.add_argument("--boot", type=Path, default=base / "boot/boot.bin")
-    parser.add_argument("--shell", type=Path, default=base / "shell.bin")
+    parser.add_argument("--shell", type=Path, default=base / "halfling.bin")
     args = parser.parse_args()
 
     source = args.directory.resolve()
