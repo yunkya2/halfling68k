@@ -896,6 +896,41 @@ static void dispatch(char *line)
     }
 }
 
+/* Run A:\AUTOEXEC.BAT if present, COMMAND.X style: each line is
+   echoed after the prompt and dispatched as a shell command. */
+static void run_autoexec(void)
+{
+    static char buf[1024];
+    static char line[160];
+    int h, n, i, len;
+
+    h = _dos_open("A:\\AUTOEXEC.BAT", DOS_OPEN_READ);
+    if (h < 0)
+        return;
+    n = _dos_read(h, buf, sizeof buf - 1);
+    _dos_close(h);
+    if (n <= 0)
+        return;
+    buf[n] = 0;
+    len = 0;
+    for (i = 0; i <= n; i++) {
+        char c = buf[i];
+        if (c == '\r' || c == '\n' || c == 0x1A || c == 0) {
+            if (len > 0) {
+                line[len] = 0;
+                print_prompt();
+                con_printf("%s\r\n", line);
+                dispatch(line);
+                len = 0;
+            }
+            if (c == 0x1A || c == 0)
+                break;
+        } else if (len < (int)sizeof line - 1) {
+            line[len++] = c;
+        }
+    }
+}
+
 int main(void)
 {
     static char line[160];
@@ -910,6 +945,8 @@ int main(void)
     r = _dos_chgdrv(0);    /* mount boot drive A: */
     if (r < 0)
         con_printf("Drive A: cannot mount (%s)\r\n", err_text(r));
+    else
+        run_autoexec();
 
     for (;;) {
         print_prompt();
