@@ -103,6 +103,44 @@ static void show_unsupported_dos_call(int fn)
     iocs0(0x00);    /* IOCS _B_KEYINP: wait for a key */
 }
 
+/* Called from the bus/address error vectors on a private stack.
+ * 68000 has a 14-byte group-0 frame with PC at +10.  Later CPUs
+ * put PC at +2 and identify the frame length at +6. */
+void __attribute__((noreturn)) show_fatal_exception(int vector,
+            const unsigned char *frame, unsigned long usp, int cpu)
+{
+    unsigned short sr = *(const unsigned short *)frame;
+    unsigned long pc;
+    unsigned long sp;
+    int frame_size = 14;
+    char message[48];
+    int width;
+
+    if (cpu == 0) {
+        pc = *(const unsigned long *)(frame + 10);
+    } else {
+        int format = (*(const unsigned short *)(frame + 6) >> 12) & 15;
+        pc = *(const unsigned long *)(frame + 2);
+        if (format == 8)       /* 68010 bus/address error */
+            frame_size = 58;
+        else if (format == 10) /* 68020/68030 short bus fault */
+            frame_size = 32;
+        else if (format == 11) /* 68020/68030 long bus fault */
+            frame_size = 92;
+        else
+            frame_size = 8;
+    }
+    sp = (sr & 0x2000) ? (unsigned long)(frame + frame_size) : usp;
+
+    width = sprintf(message, " %s ",
+                vector == 2 ? "Bus error" : "Address error");
+    iocs_putmes(11, (96 - width) / 2, 14, width, message);
+    width = sprintf(message, " SP=$%08lX  PC=$%08lX ", sp, pc);
+    iocs_putmes(11, (96 - width) / 2, 15, width, message);
+    for (;;)
+        ;
+}
+
 /* Only the scrollable row count is changed by mode 14. */
 static int function_row_mode = 3;    /* IPL uses all 32 rows */
 static int screen_mode;              /* IPL's 768x512 text mode */

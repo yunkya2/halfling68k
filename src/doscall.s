@@ -18,8 +18,32 @@
     .globl    exec_exit
 
 dos_install:
+    move.l    #bus_error_handler, 0x08.w
+    move.l    #address_error_handler, 0x0C.w
     move.l    #dos_handler, 0x2C.w    | F-line exception vector (11)
     rts
+
+bus_error_handler:
+    moveq    #2, %d0
+    bra    fatal_error_handler
+
+address_error_handler:
+    moveq    #3, %d0
+
+fatal_error_handler:
+    | Preserve the exception frame and faulting USP before switching
+    | to a private stack.  The original SSP may be nearly exhausted.
+    movea.l    %sp, %a0
+    move    %usp, %a1
+    moveq    #0, %d1
+    move.b    0x0CBC.w, %d1    | IOCS CPU type: 0 = 68000
+    lea    fatal_stack_end, %sp
+    move.l    %d1, %sp@-
+    move.l    %a1, %sp@-
+    move.l    %a0, %sp@-
+    move.l    %d0, %sp@-
+    jsr    show_fatal_exception
+1:  bra    1b
 
 dos_handler:
     movem.l    %d1-%d7/%a0-%a6, %sp@-
@@ -85,3 +109,9 @@ exec_exit:
     movea.l    44(%a5), %sp        | restore caller SP
     movem.l    (%a5), %d2-%d7/%a2-%a6
     jmp    (%a0)
+
+    .bss
+    .balign 4
+fatal_stack:
+    .space 2048
+fatal_stack_end:
