@@ -653,6 +653,26 @@ static unsigned long mem_largest_free(void)
     return best;
 }
 
+/* Give a process the largest contiguous free block.  Keep the size
+ * check here so an image cannot overlap its own stack. */
+static struct mcb *mem_alloc_largest(unsigned long minimum, void *owner)
+{
+    struct mcb *m, *best = NULL;
+    unsigned long largest = 0;
+
+    mem_init();
+    for (m = mem_head; m; m = m->next) {
+        unsigned long size = (char *)m->block_end - (char *)m;
+        if (!m->parent && size >= minimum && size > largest) {
+            best = m;
+            largest = size;
+        }
+    }
+    if (best)
+        best->parent = owner;
+    return best;
+}
+
 static void mem_coalesce(struct mcb *m)
 {
     if (m->next && !m->next->parent &&
@@ -821,9 +841,12 @@ static int load_program(const char *file,
     FIL fil;
     unsigned char hdrbuf[64];
     struct xheader hdr;
-    unsigned long image_size, block_size;
+    unsigned long image_size, minimum_size, env_len = 0;
     struct mcb *mcb = NULL;
+    struct mcb *cm = NULL, *em = NULL;
     struct dos_psp *psp = NULL;
+    const char *env_src = envptr;
+    static const char default_env[] = "PATH=A:\\\0\0";
     char *prog, *bss_end;
     int slot = -1, i, err;
     FRESULT r;
@@ -874,31 +897,55 @@ static int load_program(const char *file,
             f_close(&fil);
             return DOS_ERR_TOO_MANY;
         }
-        /* block: MCB+PSP (256) + image + BSS + stack/heap room
-         * (elf2x68k crt0 defaults: 32KB stack + 64KB heap) */
-        block_size = 256 + image_size + hdr.bss_size + 0x20000;
-        mcb = mem_alloc(block_size - 16, (void *)-1);
-        if (!mcb) {
-            block_size = 256 + image_size + hdr.bss_size + 0x10000;
-            mcb = mem_alloc(block_size - 16, (void *)-1);
+        /* Reserve these first; the program receives the largest
+         * remaining contiguous block, including its stack and heap. */
+        if (!env_src)
+            env_src = default_env;
+        while (env_len < 4096 &&
+               !(env_src[env_len] == 0 && env_src[env_len + 1] == 0))
+            env_len++;
+        env_len += 2;
+        cm = mem_alloc(256, (void *)-1);
+        em = mem_alloc(env_len, (void *)-1);
+        if (!cm || !em) {
+            if (cm)
+                mem_free((char *)cm + 16);
+            if (em)
+                mem_free((char *)em + 16);
+            f_close(&fil);
+            return DOS_ERR_DENIED;
         }
+        /* MCB+PSP (256), image, BSS, and at least 16 KiB for stacks. */
+        minimum_size = 256 + image_size + hdr.bss_size + 0x4000;
+        mcb = mem_alloc_largest(minimum_size, (void *)-1);
         if (!mcb) {
-            block_size = 256 + image_size + hdr.bss_size + 0x4000;
-            mcb = mem_alloc(block_size - 16, (void *)-1);
-        }
-        if (!mcb) {
+            mem_free((char *)cm + 16);
+            mem_free((char *)em + 16);
             f_close(&fil);
             return DOS_ERR_DENIED;    /* out of memory */
         }
         psp = (struct dos_psp *)((char *)mcb + 16);
-        mcb->parent = psp;    /* owned by the child itself */
+        mcb->parent = psp;
+        cm->parent = psp;
+        em->parent = psp;
+        loaded[slot].comline =
+            (struct dos_comline *)((char *)cm + 16);
+        if (cmdline)
+            memcpy(loaded[slot].comline, cmdline, 256);
+        else
+            memset(loaded[slot].comline, 0, 256);
+        loaded[slot].env = (char *)em + 16;
+        memcpy(loaded[slot].env, env_src, env_len);
         prog = (char *)mcb + 256;
     }
 
     if (read_exact(&fil, prog, image_size) < 0) {
         f_close(&fil);
-        if (mcb)
+        if (mcb) {
             mem_free(psp);
+            mem_free((char *)cm + 16);
+            mem_free((char *)em + 16);
+        }
         return DOS_ERR_DRIVE_NOT_READY;
     }
     bss_end = prog + image_size + hdr.bss_size;
@@ -966,8 +1013,11 @@ static int load_program(const char *file,
         }
         if (fail) {
             f_close(&fil);
-            if (mcb)
+            if (mcb) {
                 mem_free(psp);
+                mem_free((char *)cm + 16);
+                mem_free((char *)em + 16);
+            }
             return DOS_ERR_DRIVE_NOT_READY;
         }
     }
@@ -978,38 +1028,6 @@ static int load_program(const char *file,
 
     /* PSP setup */
     memset(psp, 0, sizeof *psp);
-    {
-        /* command line and environment copies, owned by child */
-        struct mcb *cm = mem_alloc(256, psp);
-        struct mcb *em;
-        const char *env_src = envptr;
-        static const char default_env[] = "PATH=A:\\\0\0";
-        unsigned long env_len = 0;
-
-        if (!env_src)
-            env_src = default_env;
-        while (env_len < 4096 &&
-               !(env_src[env_len] == 0 && env_src[env_len + 1] == 0))
-            env_len++;
-        env_len += 2;
-        em = mem_alloc(env_len, psp);
-        if (!cm || !em) {
-            if (cm)
-                mem_free((char *)cm + 16);
-            if (em)
-                mem_free((char *)em + 16);
-            mem_free(psp);
-            return DOS_ERR_DENIED;
-        }
-        loaded[slot].comline =
-            (struct dos_comline *)((char *)cm + 16);
-        if (cmdline)
-            memcpy(loaded[slot].comline, cmdline, 256);
-        else
-            memset(loaded[slot].comline, 0, 256);
-        loaded[slot].env = (char *)em + 16;
-        memcpy(loaded[slot].env, env_src, env_len);
-    }
     psp->env = loaded[slot].env;
     psp->comline = loaded[slot].comline;
     for (i = 0; i < 12; i++)
