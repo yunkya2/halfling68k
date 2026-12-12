@@ -8,7 +8,7 @@
  *
  * Implemented subset (function numbers as in Human68k):
  *   character I/O: _GETCHAR _PUTCHAR _INPOUT _INKEY _GETC _PRINT
- *                  _KEYSNS _KFLUSH
+ *                  _KEYSNS _KFLUSH _CONCTRL
  *   file I/O:      _MKDIR _RMDIR _CHDIR _CREATE _OPEN _CLOSE _READ
  *                  _WRITE _DELETE _SEEK _CHMOD _CURDIR _FILES
  *                  _NFILES _RENAME _FILEDATE _NEWFILE
@@ -133,6 +133,25 @@ struct dos_psp {
         : "=d"(_d0) : "d"(a) : "cc", "memory");        \
        _d0; })
 
+#define DOS_CALL_WW(op, a, b)                    \
+    ({ register int _d0 __asm__("d0");            \
+       __asm__ __volatile__(                \
+        "move.w %2,%%sp@-\n\tmove.w %1,%%sp@-\n\t"    \
+        ".word " #op "\n\taddq.l #4,%%sp"        \
+        : "=d"(_d0) : "d"(a), "d"(b)            \
+        : "cc", "memory");                \
+       _d0; })
+
+#define DOS_CALL_WWW(op, a, b, c)                \
+    ({ register int _d0 __asm__("d0");            \
+       __asm__ __volatile__(                \
+        "move.w %3,%%sp@-\n\tmove.w %2,%%sp@-\n\t"    \
+        "move.w %1,%%sp@-\n\t.word " #op "\n\t"        \
+        "addq.l #6,%%sp"                \
+        : "=d"(_d0) : "d"(a), "d"(b), "d"(c)        \
+        : "cc", "memory");                \
+       _d0; })
+
 #define DOS_CALL_L(op, a)                    \
     ({ register int _d0 __asm__("d0");            \
        __asm__ __volatile__(                \
@@ -214,6 +233,16 @@ static inline int _dos_getc(void)        { return DOS_CALL0(0xFF08); }
 static inline int _dos_print(const char *s)    { return DOS_CALL_L(0xFF09, s); }
 static inline int _dos_keysns(void)        { return DOS_CALL0(0xFF0B); }
 static inline int _dos_kflush(int mode)        { return DOS_CALL_W(0xFF0C, mode); }
+/* _CONCTRL: modes 4,5,17,18 have no extra argument. */
+static inline int _dos_conctrl0(int mode)    { return DOS_CALL_W(0xFF23, mode); }
+static inline int _dos_conctrlw(int mode, int value)
+                        { return DOS_CALL_WW(0xFF23, mode, value); }
+static inline int _dos_conctrlp(int mode, const char *text)
+                        { return DOS_CALL_WL(0xFF23, mode, text); }
+static inline int _dos_conctrlxy(int x, int y)
+                        { return DOS_CALL_WWW(0xFF23, 3, x, y); }
+static inline int _dos_conctrlscroll(int first, int count)
+                        { return DOS_CALL_WWW(0xFF23, 15, first, count); }
 
 /* drive / misc */
 static inline int _dos_fflush(void)        { return DOS_CALL0(0xFF0D); }

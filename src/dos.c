@@ -40,6 +40,31 @@ static int iocs1(int fn, int d1)
     return _d0;
 }
 
+static int iocs2(int fn, int d1, int d2)
+{
+    register int _d0 __asm__("d0") = fn;
+    register int _d1 __asm__("d1") = d1;
+    register int _d2 __asm__("d2") = d2;
+    __asm__ __volatile__("trap #15"
+                 : "+d"(_d0), "+d"(_d1), "+d"(_d2)
+                 :
+                 : "cc", "memory");
+    return _d0;
+}
+
+static void iocs_consol(int *start, int *range)
+{
+    register int _d0 __asm__("d0") = 0x2E;    /* IOCS _B_CONSOL */
+    register int _d1 __asm__("d1") = *start;
+    register int _d2 __asm__("d2") = *range;
+    __asm__ __volatile__("trap #15"
+                 : "+d"(_d0), "+d"(_d1), "+d"(_d2)
+                 :
+                 : "cc", "memory");
+    *start = _d1;
+    *range = _d2;
+}
+
 static int iocs_a1(int fn, const void *a1)
 {
     register int _d0 __asm__("d0") = fn;
@@ -49,6 +74,90 @@ static int iocs_a1(int fn, const void *a1)
                  :
                  : "cc", "memory");
     return _d0;
+}
+
+static void iocs_putmes(int attr, int col, int row, int width,
+            const char *message)
+{
+    register int _d0 __asm__("d0") = 0x2F;    /* IOCS _B_PUTMES */
+    register int _d1 __asm__("d1") = attr;
+    register int _d2 __asm__("d2") = col;
+    register int _d3 __asm__("d3") = row;
+    register int _d4 __asm__("d4") = width - 1;
+    register const char *_a1 __asm__("a1") = message;
+    __asm__ __volatile__("trap #15"
+                 : "+d"(_d0), "+d"(_d1), "+d"(_d2),
+                   "+d"(_d3), "+d"(_d4), "+a"(_a1)
+                 :
+                 : "cc", "memory");
+}
+
+static void show_unsupported_dos_call(int fn)
+{
+    char message[40];
+    int width = sprintf(message, " Unsupported DOS call $FF%02X ", fn);
+
+    /* IPL text mode is 96 columns by 32 rows.  _B_PUTMES does not
+     * move the cursor or scroll the text display. */
+    iocs_putmes(11, (96 - width) / 2, 15, width, message);
+    iocs0(0x00);    /* IOCS _B_KEYINP: wait for a key */
+}
+
+/* Only the scrollable row count is changed by mode 14. */
+static int function_row_mode = 3;    /* IPL uses all 32 rows */
+static int screen_mode;              /* IPL's 768x512 text mode */
+
+static int conctrl_function_row(int mode)
+{
+    int previous = function_row_mode;
+    int start = -1, range = -1;
+
+    if (mode == -1)
+        return previous;
+    if (mode < 0 || mode > 3)
+        return DOS_ERR_INVALID_MODE;
+    iocs_consol(&start, &range);    /* preserve the column count */
+    start = 0;
+    range = (range & 0xFFFF0000) | (mode == 3 ? 31 : 30);
+    iocs_consol(&start, &range);
+    function_row_mode = mode;
+    return previous;
+}
+
+static int conctrl_scroll_range(int first, int count)
+{
+    int start = -1, range = -1;
+    int last = function_row_mode == 3 ? 32 : 31;
+
+    if (first < 0 || count <= 0 || first + count > last)
+        return DOS_ERR_INVALID_MODE;
+    iocs_consol(&start, &range);    /* preserve the column count */
+    start = first << 4;            /* text row to pixel Y coordinate */
+    range = (range & 0xFFFF0000) | (count - 1);
+    iocs_consol(&start, &range);
+    return 0;
+}
+
+static int conctrl_screen_mode(int mode)
+{
+    static const unsigned char crt_modes[] = { 0x10, 0x10, 4, 4, 8, 12 };
+    int previous = screen_mode;
+    int start = -1, range = -1;
+
+    if (mode == -1)
+        return previous;
+    if (mode < 0 || mode >= (int)sizeof crt_modes)
+        return DOS_ERR_INVALID_MODE;
+    iocs1(0x10, crt_modes[mode]);    /* IOCS _CRTMOD */
+    if (mode & 1 || mode >= 4)
+        iocs0(0x90);            /* IOCS _G_CLR_ON */
+    screen_mode = mode;
+    if (function_row_mode != 3) {
+        iocs_consol(&start, &range);
+        range = (range & 0xFFFF0000) | ((range & 0xFFFF) - 1);
+        iocs_consol(&start, &range);
+    }
+    return previous;
 }
 
 /* ---------- volumes ---------- */
@@ -1076,6 +1185,27 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         if (ARG_W(0) == 0x07 || ARG_W(0) == 0x08)
             return keyin();
         return 0;
+    case 0x23: {    /* _CONCTRL */
+        int mode = ARG_W(0);
+        switch (mode) {
+        case 0:    return iocs1(0x20, ARG_W(2));  /* _B_PUTC */
+        case 1:    return iocs_a1(0x21, ARG_P(2)); /* _B_PRINT */
+        case 2:    return iocs1(0x22, ARG_W(2));  /* _B_COLOR */
+        case 3:    return iocs2(0x23, ARG_W(2), ARG_W(4));
+        case 4:    return iocs0(0x24);           /* _B_DOWN_S */
+        case 5:    return iocs0(0x25);           /* _B_UP_S */
+        case 6: case 7: case 8: case 9:
+            return iocs1(0x20 + mode, ARG_W(2));
+        case 10: case 11: case 12: case 13:
+            return iocs1(0x20 + mode, ARG_W(2));
+        case 14:   return conctrl_function_row(ARG_W(2));
+        case 15:   return conctrl_scroll_range(ARG_W(2), ARG_W(4));
+        case 16:   return conctrl_screen_mode(ARG_W(2));
+        case 17:   iocs0(0xAE); return 0; /* _OS_CURON */
+        case 18:   iocs0(0xAF); return 0; /* _OS_CUROF */
+        default:   return DOS_ERR_INVALID_MODE;
+        }
+    }
 
     /* ----- drive / misc ----- */
     case 0x00:    /* _EXIT */
@@ -1531,6 +1661,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         }
     }
     default:
+        show_unsupported_dos_call(fn);
         return DOS_ERR_INVALID_FN;
     }
 }

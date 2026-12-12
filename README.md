@@ -27,7 +27,8 @@ DOSコールを持つ小さなOS。FATファイルシステムのファイル操
 - 実装済みDOSコール:
   - 文字入出力: `_GETCHAR` ($FF01) / `_PUTCHAR` ($FF02) /
     `_INPOUT` ($FF06) / `_INKEY` ($FF07) / `_GETC` ($FF08) /
-    `_PRINT` ($FF09) / `_KEYSNS` ($FF0B) / `_KFLUSH` ($FF0C)
+    `_PRINT` ($FF09) / `_KEYSNS` ($FF0B) / `_KFLUSH` ($FF0C) /
+    `_CONCTRL` ($FF23)
   - ファイルI/O: `_MKDIR` ($FF39) / `_RMDIR` ($FF3A) /
     `_CHDIR` ($FF3B) / `_CREATE` ($FF3C) / `_OPEN` ($FF3D) /
     `_CLOSE` ($FF3E) / `_READ` ($FF3F) / `_WRITE` ($FF40) /
@@ -65,6 +66,8 @@ DOSコールを持つ小さなOS。FATファイルシステムのファイル操
     Fラインではなく通常のC関数 (`dos_format` / `dos_remount`)
     としてシェルから呼んでいる。カーソル位置決め (`_B_LOCATE`)
     もDOS側に相当物がないためIOCS直接。
+  - `_CONCTRL` のモード14はスクロール範囲のみ切り替える。
+    ファンクションキー行の文字表示は行わない。
 - ディスクは通常のFAT12ボリューム (2HD, 1024バイト/セクタ、
   予約セクタ1) で、Human68kやPCからもデータディスクとして
   読み書きできる。`HALFLING.SYS` を差し替えればOSを更新
