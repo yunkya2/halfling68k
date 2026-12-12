@@ -4,7 +4,17 @@
     .text
     .globl    _start
 _start:
-    movea.l    #0x6800, %sp        | OS stack grows below the image
+    | Shell stack: bottom (end) of the 64 KiB block that
+    | mem_init() allocates for the shell at mem_start()
+    | (= align(_end + 32 KiB, 8 KiB)); child processes are
+    | allocated from the free memory after that block.
+    lea    _end, %sp
+    adda.l    #0x8000, %sp
+    move.l    %sp, %d0
+    addi.l    #0x1FFF, %d0
+    andi.l    #0xFFFFE000, %d0
+    movea.l    %d0, %sp
+    adda.l    #0x10000, %sp
     move.w    %d7, boot_pda_mode    | save boot drive pda_mode
 
     | clear BSS

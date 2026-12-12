@@ -15,6 +15,7 @@
 #include "../fatfs/diskio.h"
 #include "dos.h"
 #include "minilibc.h"
+#include "console.h"
 
 #ifndef AM_VOL
 #define AM_VOL    0x08    /* volume label attribute (not in FatFs) */
@@ -100,7 +101,6 @@ static void show_unsupported_dos_call(int fn)
     /* IPL text mode is 96 columns by 32 rows.  _B_PUTMES does not
      * move the cursor or scroll the text display. */
     iocs_putmes(11, (96 - width) / 2, 15, width, message);
-    iocs0(0x00);    /* IOCS _B_KEYINP: wait for a key */
 }
 
 /* Called from the bus/address error vectors on a private stack.
@@ -626,7 +626,8 @@ static int last_exit_code;
 
 static char *mem_start(void)
 {
-    return (char *)(((unsigned long)&_end + 0x1FFFUL) & ~0x1FFFUL);
+    /* shell stack occupies 32 KiB above _end (see crt0.s) */
+    return (char *)(((unsigned long)&_end + 0x8000UL + 0x1FFFUL) & ~0x1FFFUL);
 }
 
 static void mem_init(void)
@@ -639,11 +640,18 @@ static void mem_init(void)
     if (end < 0x100000UL || end > MAX_RAM_END ||
         end < (unsigned long)mem_start() + 16)
         return;
+    /* Allocate the shell's own block first (64 KiB, stack at
+     * its end; see crt0.s), like COMMAND.X under Human68k.
+     * Child processes use the free memory after it. */
     mem_head = (struct mcb *)mem_start();
     mem_head->prev = NULL;
-    mem_head->parent = NULL;
-    mem_head->block_end = (void *)end;
-    mem_head->next = NULL;
+    mem_head->parent = &shell_psp;
+    mem_head->block_end = mem_start() + 0x10000;
+    mem_head->next = (struct mcb *)mem_head->block_end;
+    mem_head->next->prev = mem_head;
+    mem_head->next->parent = NULL;
+    mem_head->next->block_end = (void *)end;
+    mem_head->next->next = NULL;
 }
 
 /* allocate a block with at least `size` usable bytes for owner;
@@ -790,7 +798,20 @@ static int mem_setblock(void *ptr, unsigned long size)
         /* shrink back to exact need, releasing the tail */
         return mem_setblock(ptr, size);
     }
-    return DOS_ERR_DENIED;    /* cannot grow: out of memory */
+    /* Cannot grow to the requested size: Human68k grows the
+     * block as far as possible and returns $81xxxxxx, where
+     * xxxxxx is the maximum usable size (programs pass
+     * $FFFFFF to claim all remaining RAM, then retry with
+     * the returned size). */
+    if (m->next && !m->next->parent &&
+        (char *)m->block_end == (char *)m->next) {
+        m->block_end = m->next->block_end;
+        m->next = m->next->next;
+        if (m->next)
+            m->next->prev = m;
+    }
+    return (int)(0x81000000UL |
+                 ((char *)m->block_end - (char *)m - 16));
 }
 
 static void mem_free_owner(void *owner)
@@ -863,21 +884,39 @@ static int exec_depth;
 static int read_exact(FIL *fil, void *buf, unsigned long len)
 {
     unsigned char *p = buf;
+    /* Keep resident-driver timer interrupts out of the whole
+     * load: MCDRV068's handler corrupts IOCS disk state when it
+     * runs between sector reads. */
+    volatile unsigned char *imra = (volatile unsigned char *)0xE88013;
+    volatile unsigned char *imrb = (volatile unsigned char *)0xE88015;
+    unsigned char save_a = *imra, save_b = *imrb;
+    int result = 0;
+    /* Stop the other DMAC channels (ADPCM ch3 etc.) while the
+     * floppy DMA (ch2) runs; a resident PCM driver leaves ch3
+     * active and its completion interrupts corrupt the load. */
+    volatile unsigned char *ccr3 = (volatile unsigned char *)0xE840C7;
+    *imra = 0;
+    *imrb = 0;
+    *ccr3 = 0;    /* stop ADPCM DMA; driver restarts it on use */
     while (len > 0) {
         UINT br;
         unsigned long chunk = len > 8192 ? 8192 : len;
-        if (f_read(fil, p, (UINT)chunk, &br) != FR_OK || br == 0)
-            return -1;
+        if (f_read(fil, p, (UINT)chunk, &br) != FR_OK || br == 0) {
+            result = -1;
+            break;
+        }
         p += br;
         len -= br;
     }
-    return 0;
+    *imra = save_a;
+    *imrb = save_b;
+    return result;
 }
 
 /* load an .X file into a fresh memory block; on success returns
  * slot index in loaded[] or negative DOS error.  If loadaddr is
  * non-NULL (mode 3), load there instead without PSP/block. */
-static int load_program(const char *file,
+static int load_program_inner(const char *file,
             const struct dos_comline *cmdline,
             const char *envptr,
             void *loadaddr, unsigned long limit)
@@ -960,7 +999,7 @@ static int load_program(const char *file,
             return DOS_ERR_DENIED;
         }
         /* MCB+PSP (256), image, BSS, and at least 16 KiB for stacks. */
-        minimum_size = 256 + image_size + hdr.bss_size + 0x4000;
+        minimum_size = 256 + image_size + hdr.bss_size + 0x10000;
         mcb = mem_alloc_largest(minimum_size, (void *)-1);
         if (!mcb) {
             mem_free((char *)cm + 16);
@@ -1077,15 +1116,20 @@ static int load_program(const char *file,
     for (i = 0; i < 12; i++)
         psp->handle[i] = i < 5 ? (unsigned char)i : 0xFF;
     psp->bss = prog + image_size;
+    /* The child starts on the shell's user stack (bottom of
+     * the shell block allocated in mem_init), like a process
+     * launched from COMMAND.X.  Most programs then set up
+     * their own user stack inside their block; small ones
+     * simply keep using the shell's, which stays reserved.
+     * A stack at the end of free RAM would sit in memory the
+     * program frees with _SETBLOCK and later allocations
+     * would overwrite it. */
     psp->heap = bss_end;
-    psp->stack = (char *)mcb->block_end - 0x2000;
-    psp->usp = psp->stack;
-    /* Leave headroom above SSP: after _SUPER(0) the caller's A7 is
-       the SSP, and its argument cleanup (addq #4,a7) moves A7 above
-       the frame end _SUPER returned.  With SSP at the very top of
-       RAM that pushes the next exception frame past the RAM end
-       and double-faults (seen with GRADIUS.X). */
-    psp->ssp = (char *)mcb->block_end - 0x1000;
+    /* PSP stack field records the top of the program block
+     * (heap sizing in crt0); the initial USP is the shell's. */
+    psp->stack = (char *)mcb->block_end;
+    psp->usp = mem_start() + 0x10000;
+    psp->ssp = mem_start() + 0x8000;
     psp->sr = 0;
     strncpy(psp->exe_path, file, sizeof psp->exe_path - 1);
     {
@@ -1101,6 +1145,27 @@ static int load_program(const char *file,
     loaded[slot].entry = prog + hdr.entry;
     loaded[slot].a1 = bss_end;
     return slot;
+}
+
+/* Load with resident-driver interrupts masked for the whole
+ * operation (open, read, relocation): a resident music
+ * driver's timer handler running mid-load corrupts IOCS
+ * disk state and the loaded image. */
+static int load_program(const char *file,
+            const struct dos_comline *cmdline,
+            const char *envptr,
+            void *loadaddr, unsigned long limit)
+{
+    volatile unsigned char *imra = (volatile unsigned char *)0xE88013;
+    volatile unsigned char *imrb = (volatile unsigned char *)0xE88015;
+    unsigned char save_a = *imra, save_b = *imrb;
+    int r;
+    *imra = 0;
+    *imrb = 0;
+    r = load_program_inner(file, cmdline, envptr, loadaddr, limit);
+    *imra = save_a;
+    *imrb = save_b;
+    return r;
 }
 
 /* run a loaded program; returns its exit code */
@@ -1137,6 +1202,9 @@ static int run_loaded(int slot)
         for (k = 0; k < 4; k++)
             *(volatile unsigned char *)(0xE88000 + mfp_regs[k]) |= saved[k];
     }
+
+    psp = exec_stack[depth].child_psp;
+    mcb = (struct mcb *)((char *)psp - 16);
 
     /* A resident program may leave the interrupt mask raised;
      * restore it so keyboard/FDD interrupts reach the shell. */
@@ -1250,15 +1318,241 @@ static int dos_exec(int mode, const void *arg1, const void *arg2,
 #define ARG_L(off)    (*(const long *)((const char *)args + (off)))
 #define ARG_P(off)    ((void *)ARG_L(off))
 
+
+/* ---- FEFUNC ($FExx): FLOAT2-equivalent floating point package ----
+ * Register interface: d0-d7 in regs[0..7], a0-a6 in regs[8..14].
+ * Result in d0 (and d1 for double), condition codes in frame SR.
+ * Implemented: integer mul/div/mod, rand/srand/randomize,
+ * string<->integer conversions, int/float/double conversions and
+ * double arithmetic/comparison.  Others return -1 with C set. */
+static unsigned short rand_table[55];
+static int rand_ptr = -1;
+static unsigned long rnd_table[55];
+static int rnd_ptr = -1;
+
+static void rand_shuffle(void)
+{
+    int i;
+    for (i = 0; i < 24; i++)
+        rand_table[i] -= rand_table[i + 31];
+}
+static void rand_init(int t)
+{
+    int i;
+    for (i = 0; i < 55; i++) {
+        t = (short)t * 15625 + 1;
+        rand_table[i] = (unsigned short)t;
+    }
+    rand_ptr = 54;
+    rand_shuffle();
+}
+static void rnd_shuffle(void)
+{
+    int i;
+    for (i = 0; i < 24; i++)
+        rnd_table[i] -= rnd_table[i + 31];
+    for (i = 24; i < 55; i++)
+        rnd_table[i] -= rnd_table[i - 24];
+}
+static void rnd_init(int t)
+{
+    int i;
+    for (i = 0; i < 55; i++) {
+        t = (short)t * 15625 + 1;
+        rnd_table[i] = ((unsigned long)t << 16) | (unsigned short)t;
+    }
+    rnd_ptr = 54;
+    rnd_shuffle();
+    rnd_shuffle();
+    rnd_shuffle();
+}
+
+#define CCR_C 0x01
+#define CCR_V 0x02
+#define CCR_Z 0x04
+#define CCR_N 0x08
+
+static int fefunc(int fn, unsigned long *regs, unsigned short *frame)
+{
+    long x = (long)regs[0], y = (long)regs[1];
+    unsigned long ux = regs[0], uy = regs[1];
+    int ccr = 0;
+    union { double d; unsigned long long u; } du;
+    double xd, yd, zd;
+
+    switch (fn) {
+    case 0x00: {    /* __LMUL */
+        long long z = (long long)x * y;
+        regs[0] = (unsigned long)z;
+        if (z != (long)z) ccr = CCR_V | CCR_C;
+        break;
+    }
+    case 0x01:    /* __LDIV */
+        if (y == 0) ccr = CCR_Z | CCR_C;
+        else if (x == -2147483647L - 1 && y == -1) {
+            regs[0] = 0x7FFFFFFF; ccr = CCR_V | CCR_C;
+        } else regs[0] = (unsigned long)(x / y);
+        break;
+    case 0x02:    /* __LMOD */
+        if (y == 0) ccr = CCR_Z | CCR_C;
+        else regs[0] = (unsigned long)(x % y);
+        break;
+    case 0x04: {    /* __UMUL */
+        unsigned long long z = (unsigned long long)ux * uy;
+        regs[0] = (unsigned long)z;
+        if (z >> 32) ccr = CCR_V | CCR_C;
+        break;
+    }
+    case 0x05:    /* __UDIV */
+        if (uy == 0) ccr = CCR_Z | CCR_C;
+        else regs[0] = ux / uy;
+        break;
+    case 0x06:    /* __UMOD */
+        if (uy == 0) ccr = CCR_Z | CCR_C;
+        else regs[0] = ux % uy;
+        break;
+    case 0x0C:    /* __RANDOMIZE */
+        rnd_init((int)regs[0]);
+        regs[0] = 0;
+        break;
+    case 0x0D:    /* __SRAND */
+        rand_init((int)regs[0]);
+        regs[0] = 0;
+        break;
+    case 0x0E:    /* __RAND */
+        if (rand_ptr < 0) rand_init(51);
+        if (rand_ptr == 54) { rand_shuffle(); rand_ptr = 0; }
+        else rand_ptr++;
+        regs[0] = rand_table[rand_ptr] & 0x7FFF;
+        break;
+    case 0x0F:    /* __RND (double 0<=x<1) */
+        if (rnd_ptr < 0) rnd_init(111);
+        if (rnd_ptr == 54) { rnd_shuffle(); rnd_ptr = 0; }
+        else rnd_ptr++;
+        du.d = (double)(rnd_table[rnd_ptr] >> 8) / 16777216.0;
+        regs[0] = (unsigned long)(du.u >> 32);
+        regs[1] = (unsigned long)du.u;
+        break;
+    case 0x10: case 0x12: case 0x14: case 0x16: {
+        /* __STOH/__STOI/__STOO/__STOB: string -> unsigned */
+        const char *p = (const char *)regs[8];
+        int base = fn == 0x10 ? 16 : fn == 0x12 ? 10 :
+                   fn == 0x14 ? 8 : 2;
+        unsigned long v = 0;
+        int any = 0, ovf = 0;
+        if (fn == 0x12 && (*p == '+' || *p == '-')) p++;
+        for (;; p++) {
+            int c = *p, digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else break;
+            if (digit >= base) break;
+            any = 1;
+            if (v > (0xFFFFFFFFUL - digit) / (unsigned)base) ovf = 1;
+            v = v * base + digit;
+        }
+        regs[8] = (unsigned long)p;
+        if (!any) ccr = CCR_N | CCR_C;
+        else if (ovf) ccr = CCR_V | CCR_C;
+        else regs[0] = v;
+        break;
+    }
+    case 0x11: case 0x13: case 0x15: case 0x17: {
+        /* __HTOS/__ITOS/__OTOS/__BTOS: unsigned -> string */
+        char *p = (char *)regs[8];
+        int base = fn == 0x11 ? 16 : fn == 0x13 ? 10 :
+                   fn == 0x15 ? 8 : 2;
+        char tmp[33];
+        int i = 0;
+        unsigned long v = ux;
+        do {
+            int digit = v % base;
+            tmp[i++] = digit < 10 ? '0' + digit : 'A' + digit - 10;
+            v /= base;
+        } while (v);
+        while (i > 0) *p++ = tmp[--i];
+        *p = 0;
+        regs[8] = (unsigned long)p;
+        break;
+    }
+    case 0x1A:    /* __LTOD */
+        du.d = (double)x;
+        regs[0] = (unsigned long)(du.u >> 32);
+        regs[1] = (unsigned long)du.u;
+        break;
+    case 0x1B:    /* __DTOL */
+        du.u = ((unsigned long long)regs[0] << 32) | regs[1];
+        regs[0] = (unsigned long)(long)du.d;
+        break;
+    case 0x1C: {  /* __LTOF */
+        union { float f; unsigned long u; } fu;
+        fu.f = (float)x;
+        regs[0] = fu.u;
+        break;
+    }
+    case 0x1D: {  /* __FTOL */
+        union { float f; unsigned long u; } fu;
+        fu.u = regs[0];
+        regs[0] = (unsigned long)(long)fu.f;
+        break;
+    }
+    case 0x1E: {  /* __FTOD */
+        union { float f; unsigned long u; } fu;
+        fu.u = regs[0];
+        du.d = (double)fu.f;
+        regs[0] = (unsigned long)(du.u >> 32);
+        regs[1] = (unsigned long)du.u;
+        break;
+    }
+    case 0x1F: {  /* __DTOF */
+        union { float f; unsigned long u; } fu;
+        du.u = ((unsigned long long)regs[0] << 32) | regs[1];
+        fu.f = (float)du.d;
+        regs[0] = fu.u;
+        break;
+    }
+    case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C:
+    case 0x2D: case 0x2E: case 0x2F: {
+        /* double tst/cmp/neg/add/sub/mul/div/mod */
+        du.u = ((unsigned long long)regs[0] << 32) | regs[1];
+        xd = du.d;
+        du.u = ((unsigned long long)regs[2] << 32) | regs[3];
+        yd = du.d;
+        if (fn == 0x28) {           /* __DTST */
+            ccr = xd < 0 ? CCR_N : xd == 0 ? CCR_Z : 0;
+            break;
+        }
+        if (fn == 0x29) {           /* __DCMP */
+            ccr = xd < yd ? CCR_N | CCR_C : xd == yd ? CCR_Z : 0;
+            break;
+        }
+        zd = fn == 0x2A ? -xd : fn == 0x2B ? xd + yd :
+             fn == 0x2C ? xd - yd : fn == 0x2D ? xd * yd :
+             fn == 0x2E ? xd / yd : xd - (long)(xd / yd) * yd;
+        du.d = zd;
+        regs[0] = (unsigned long)(du.u >> 32);
+        regs[1] = (unsigned long)du.u;
+        break;
+    }
+    default:
+        con_printf("[fefunc %02x unimplemented]\r\n", fn);
+        regs[0] = (unsigned long)-1;
+        ccr = CCR_C;
+        break;
+    }
+    frame[0] = (frame[0] & 0xFF00) | ccr;
+    return (int)regs[0];
+}
+
 int dos_dispatch(int fn, const void *args, unsigned short *frame,
-         const void *frame_end)
+         const void *frame_end, unsigned long *regs)
 {
     int err, idx;
     FRESULT r;
 
     if (!cur_psp)
         cur_psp = &shell_psp;
-
     switch (fn) {
     /* ----- character I/O ----- */
     case 0x01:    /* _GETCHAR */
@@ -1398,10 +1692,45 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
                         0xFFFF : fsp->n_fatent - 2);
         buf->sec = (unsigned short)fsp->csize;
         buf->byte = 1024;
-        return 0;
+        /* Human68k returns the free byte count in D0 */
+        return (int)(nclst * fsp->csize * 1024);
     }
 
     /* ----- file I/O ----- */
+    case 0x37: {    /* _NAMECK: expand filename into buffer
+                       drive[2] path[65] name[19] ext[5] */
+        const char *name = ARG_P(0);
+        char *buf = ARG_P(4);
+        const char *p = name, *slash = NULL, *dot = NULL;
+        int n;
+        memset(buf, 0, 92);
+        if (p[0] && p[1] == ':') {
+            buf[0] = p[0];
+            buf[1] = ':';
+            p += 2;
+        }
+        for (const char *q = p; *q; q++)
+            if (*q == '\\' || *q == '/')
+                slash = q;
+        if (slash) {
+            n = slash - p + 1;
+            if (n > 64) n = 64;
+            memcpy(buf + 2, p, n);
+            p = slash + 1;
+        }
+        for (const char *q = p; *q; q++)
+            if (*q == '.')
+                dot = q;
+        if (dot && dot != p) {
+            n = dot - p;
+            if (n > 18) n = 18;
+            memcpy(buf + 67, p, n);
+            strncpy(buf + 86, dot, 4);
+        } else {
+            strncpy(buf + 67, p, 18);
+        }
+        return 0;
+    }
     case 0x39:    /* _MKDIR */
         err = ensure_mounted_path(ARG_P(0));
         if (err)
@@ -1429,6 +1758,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         if (ARG_W(4) & (AM_VOL | AM_DIR))
             return DOS_ERR_DENIED;
         return open_common(ARG_P(0), FA_WRITE | FA_CREATE_ALWAYS);
+    case 0x6A:    /* _NEWFILE (pre-v3 numbering) */
     case 0x8B:    /* _NEWFILE */
         if (ARG_W(4) & (AM_VOL | AM_DIR))
             return DOS_ERR_DENIED;
@@ -1568,11 +1898,13 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         return dos_files(ARG_P(0), ARG_P(4), ARG_W(8));
     case 0x4F:    /* _NFILES */
         return dos_nfiles(ARG_P(0));
+    case 0x65:    /* _RENAME (pre-v3 numbering) */
     case 0x86:    /* _RENAME */
         err = ensure_mounted_path(ARG_P(0));
         if (err)
             return err;
         return dos_err(f_rename(ARG_P(0), ARG_P(4)));
+    case 0x66:    /* _FILEDATE (pre-v3 numbering) */
     case 0x87: {    /* _FILEDATE: datetime -1 = get */
         FILINFO fno;
         idx = handle_idx(ARG_W(0));
@@ -1646,9 +1978,11 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         if (ARG_W(0) == 4)
             return dos_exec(4, ARG_P(2), NULL, NULL);
         return dos_exec(ARG_W(0), ARG_P(2), ARG_P(6), ARG_P(10));
+    case 0x5F:    /* _SETPDB (pre-v3 numbering) */
     case 0x80:    /* _SETPDB */
         cur_psp = ARG_P(0);
         return 0;
+    case 0x60:    /* _GETPDB (pre-v3 numbering) */
     case 0x81:    /* _GETPDB */
         return (int)cur_psp;
     case 0xF0:    /* _EXITVC */
@@ -1802,7 +2136,44 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
             return DOS_ERR_IOCTRL;
         }
     }
+    case 0x61:    /* _SETENV (pre-v3 numbering) */
+    case 0x82:    /* _SETENV */
+        return DOS_ERR_INVALID_FN;    /* not implemented yet */
+    case 0x62:    /* _GETENV (pre-v3 numbering) */
+    case 0x83: {  /* _GETENV: name, env (0 = own), buffer */
+        const char *name = ARG_P(0);
+        const char *env = ARG_P(4);
+        char *buf = ARG_P(8);
+        int nlen = (int)strlen(name);
+        if (!env)
+            env = cur_psp ? cur_psp->env : "";
+        if ((unsigned long)env >= 0xC00000UL)
+            return -1;
+        if (buf)
+            buf[0] = 0;
+        {
+        const char *env_end = env + 4096;
+        while (env < env_end && *env) {
+            const char *eq = env;
+            while (*eq && *eq != '=')
+                eq++;
+            if (*eq == '=' && eq - env == nlen &&
+                !strncasecmp(env, name, nlen)) {
+                if (buf)
+                    strcpy(buf, eq + 1);
+                return 0;
+            }
+            env = eq;
+            while (env < env_end && *env)
+                env++;
+            env++;
+        }
+        }
+        return -1;
+    }
     default:
+        if (fn >= 0x100)
+            return fefunc(fn - 0x100, regs, frame);
         show_unsupported_dos_call(fn);
         return DOS_ERR_INVALID_FN;
     }

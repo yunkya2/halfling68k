@@ -23,6 +23,11 @@ dos_install:
     move.l    #dos_handler, 0x2C.w    | F-line exception vector (11)
     rts
 
+    .data
+fline_prev:
+    .long    0
+    .text
+
 bus_error_handler:
     moveq    #2, %d0
     bra    fatal_error_handler
@@ -46,32 +51,43 @@ fatal_error_handler:
 1:  bra    1b
 
 dos_handler:
-    movem.l    %d1-%d7/%a0-%a6, %sp@-
-    | Exception frame at 56(%sp): SR.w, PC.l, then a format/vector
+    movem.l    %d0-%d7/%a0-%a6, %sp@-
+    | Exception frame at 60(%sp): SR.w, PC.l, then a format/vector
     | word on 68010 and later. IOCS work $0CBC: 0=68000, 1+=newer.
-    movea.l    58(%sp), %a0        | PC of the F-line instruction
-    move.w    (%a0)+, %d0        | opcode $FFxx
-    move.l    %a0, 58(%sp)        | return to instruction after it
-    andi.l    #0x00FF, %d0        | function number (clear all of D0)
+    movea.l    62(%sp), %a0        | PC of the F-line instruction
+    move.w    (%a0)+, %d0        | opcode $FFxx (DOS) / $FExx (FEFUNC)
+    move.l    %a0, 62(%sp)        | return to instruction after it
+    cmpi.w    #0xFF00, %d0
+    bhs    4f                    | DOS call
+    | FEFUNC (floating point): dispatch as fn 0x100+xx so
+    | Halfling can provide the FLOAT2-equivalent functions.
+    andi.l    #0x00FF, %d0
+    addi.l    #0x100, %d0
+    bra    6f
+4:  andi.l    #0x00FF, %d0        | function number (clear all of D0)
+6:
     | A1 = first word after the exception frame (supervisor args,
     | also the stack pointer returned by _SUPER).
-    lea    62(%sp), %a1
+    lea    66(%sp), %a1
     tst.b    0x0CBC.w
     beq    1f
     addq.l    #2, %a1
-1:    move.l    %a1, %sp@-        | frame end
+1:    move.l    %sp, %d1          | saved registers d0-d7/a0-a6
+    move.l    %d1, %sp@-        | regs
+    move.l    %a1, %sp@-        | frame end
     | Argument pointer: supervisor caller -> after frame, user -> USP.
-    move.w    60(%sp), %d1
+    move.w    68(%sp), %d1
     btst    #13, %d1        | SR S bit
     bne    3f
     move    %usp, %a1
-3:    lea    60(%sp), %a0        | exception frame (for _SUPER)
+3:    lea    68(%sp), %a0        | exception frame (for _SUPER)
     move.l    %a0, %sp@-        | frame
     move.l    %a1, %sp@-        | args
     move.l    %d0, %sp@-        | function number
     jsr    dos_dispatch
-    lea    16(%sp), %sp
-    movem.l    %sp@+, %d1-%d7/%a0-%a6
+    lea    20(%sp), %sp
+    move.l    %d0, (%sp)        | result into saved d0
+    movem.l    %sp@+, %d0-%d7/%a0-%a6
     rte
 
 | exec_enter(ctx, entry, usp, ssp, a0, a1, a2, a3)

@@ -102,6 +102,19 @@ int strcasecmp(const char *a, const char *b)
     return tolower_((unsigned char)*a) - tolower_((unsigned char)*b);
 }
 
+int strncasecmp(const char *a, const char *b, size_t n)
+{
+    while (n && *a &&
+           tolower_((unsigned char)*a) == tolower_((unsigned char)*b)) {
+        a++;
+        b++;
+        n--;
+    }
+    if (!n)
+        return 0;
+    return tolower_((unsigned char)*a) - tolower_((unsigned char)*b);
+}
+
 char *strchr(const char *s, int c)
 {
     for (;; s++) {

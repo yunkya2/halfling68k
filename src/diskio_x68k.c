@@ -33,11 +33,21 @@ static int iocs_disk(int fn, int pda_mode, int pos, int size, void *buf)
     register int _d2 __asm__("d2") = pos;
     register int _d3 __asm__("d3") = size;
     register void *_a1 __asm__("a1") = buf;
+    /* Mask MFP interrupts during the DMA transfer: a resident
+     * driver's timer handler (e.g. MCDRV068) must not reprogram
+     * the DMAC while IOCS is using it for the floppy. */
+    volatile unsigned char *imra = (volatile unsigned char *)0xE88013;
+    volatile unsigned char *imrb = (volatile unsigned char *)0xE88015;
+    unsigned char save_a = *imra, save_b = *imrb;
+    *imra = 0;
+    *imrb = 0;
     __asm__ __volatile__("trap #15"
                  : "+d"(_d0), "+d"(_d1), "+d"(_d2), "+d"(_d3),
                    "+a"(_a1)
                  :
                  : "cc", "memory");
+    *imra = save_a;
+    *imrb = save_b;
     return _d0;
 }
 
