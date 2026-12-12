@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+
+# m68k build products and disk images
+*.o
+*.elf
+*.bin
+*.x
+*.xdf
+*.tmp
