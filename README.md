@@ -122,7 +122,7 @@ A: が起動ディスク、B: がもう一方のフロッピー。
 elf2x68kツールチェイン (`~/workspace/x68k-dev/elf2x68k`) を使用。
 
 ```
-make            # halfling68k.xdf を生成
+make            # halfling68k.xdf と halfling.x を生成
 make clean
 ```
 

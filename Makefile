@@ -10,6 +10,7 @@ TC      := .
 CC      := m68k-xelf-gcc
 NM      := m68k-xelf-nm
 OBJCOPY := m68k-xelf-objcopy
+ELF2X   := elf2x68k.py
 CFLAGS  := -m68000 -Os -ffreestanding -fno-builtin -Wall -Wextra \
 	   -Wno-unused-parameter -I fatfs -I src
 LDFLAGS := -m68000 -nostdlib -nostartfiles -specs=x68knodos.specs
@@ -17,7 +18,7 @@ LDFLAGS := -m68000 -nostdlib -nostartfiles -specs=x68knodos.specs
 SHELL_OBJS := src/crt0.o src/doscall.o src/dos.o src/shell.o src/console.o src/minilibc.o \
 	      src/diskio_x68k.o fatfs/ff.o
 
-all: halfling68k.xdf
+all: halfling68k.xdf halfling.x
 
 boot/boot.bin: boot/boot.s
 	$(CC) -m68000 -c boot/boot.s -o boot/boot.o
@@ -32,12 +33,17 @@ boot/boot.bin: boot/boot.s
 	@test $$(stat -c%s boot/boot.bin) -eq 1024 || \
 		{ echo "boot.bin is not 1024 bytes"; exit 1; }
 
-shell.bin: $(SHELL_OBJS)
+shell.elf: $(SHELL_OBJS)
 	$(CC) $(LDFLAGS) -Ttext=0x6800 $(SHELL_OBJS) -lgcc -o shell.elf
 	@$(NM) shell.elf | grep -q '^00006800 T _start$$' || \
 		{ echo "shell _start is not at 0x6800"; exit 1; }
+
+shell.bin: shell.elf
 	$(OBJCOPY) -O binary shell.elf shell.bin
 	@ls -la shell.bin
+
+halfling.x: shell.elf
+	$(ELF2X) shell.elf -o $@
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -53,6 +59,6 @@ halfling68k.xdf: boot/boot.bin shell.bin sample/hello.x mkimage.py
 
 clean:
 	rm -f boot/*.o boot/*.elf boot/boot.bin boot/boot.x src/*.o fatfs/*.o \
-	      shell.elf shell.bin shell.x halfling68k.xdf sample/hello.x sample/hello.x.elf
+	      shell.elf shell.bin shell.x halfling.x halfling68k.xdf sample/hello.x sample/hello.x.elf
 
 .PHONY: all clean
