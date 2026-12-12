@@ -1163,7 +1163,30 @@ static int load_program(const char *file,
     psp->usp = mem_start() + 0x10000;
     psp->ssp = (void *)0x6800;    /* parent's supervisor stack */
     psp->sr = 0;
-    strncpy(psp->exe_path, file, sizeof psp->exe_path - 1);
+    /* PSP exe_path is the absolute path in Human68k; programs
+     * parse the drive letter and directory out of it. */
+    if (file[0] && file[1] == ':') {
+        strncpy(psp->exe_path, file, sizeof psp->exe_path - 1);
+    } else {
+        char cwd[128];
+        if (f_getcwd(cwd, sizeof cwd) != FR_OK)
+            strcpy(cwd, "A:/");
+        sprintf(psp->exe_path, "%s%s%s",
+                 cwd, cwd[strlen(cwd) - 1] == '/' ? "" : "/", file);
+    }
+    {
+        char *p, *slash = 0;
+        for (p = psp->exe_path; *p; p++) {
+            if (*p == '/')
+                *p = '\\';
+            if (*p == '\\')
+                slash = p;
+        }
+        /* exe_path holds the directory part only; the file
+         * name is in exe_name. */
+        if (slash)
+            slash[1] = 0;
+    }
     {
         const char *base = file;
         const char *p;
