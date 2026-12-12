@@ -237,7 +237,7 @@ static int path_drive_idx(const char *path)
 
 static int cur_drive_idx(void)
 {
-    char cwd[8];
+    char cwd[160];    /* must hold the full "B:/QUICKSTA" path */
     if (f_getcwd(cwd, sizeof cwd) == FR_OK && cwd[1] == ':')
         return cwd[0] - 'A';
     return 0;
@@ -1074,7 +1074,12 @@ static int load_program(const char *file,
     psp->heap = bss_end;
     psp->stack = (char *)mcb->block_end - 0x2000;
     psp->usp = psp->stack;
-    psp->ssp = mcb->block_end;
+    /* Leave headroom above SSP: after _SUPER(0) the caller's A7 is
+       the SSP, and its argument cleanup (addq #4,a7) moves A7 above
+       the frame end _SUPER returned.  With SSP at the very top of
+       RAM that pushes the next exception frame past the RAM end
+       and double-faults (seen with GRADIUS.X). */
+    psp->ssp = (char *)mcb->block_end - 0x100;
     psp->sr = 0;
     strncpy(psp->exe_path, file, sizeof psp->exe_path - 1);
     {

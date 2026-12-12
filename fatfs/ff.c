@@ -2381,6 +2381,21 @@ static FRESULT dir_read (
 /* Directory handling - Find an object in the directory                  */
 /*-----------------------------------------------------------------------*/
 
+/* Halfling68k: Human68k disks may store lowercase letters in SFN
+   directory entries (e.g. GRADIUS.68k); match case-insensitively. */
+static int sfn_match (const BYTE* dir, const BYTE* fn)
+{
+    int i;
+    for (i = 0; i < 11; i++) {
+        BYTE a = dir[i], b = fn[i];
+        if (a >= 'a' && a <= 'z') a = (BYTE)(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = (BYTE)(b - 'a' + 'A');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+
 static FRESULT dir_find (    /* FR_OK(0):succeeded, !=0:error */
     DIR* dp                    /* Pointer to the directory object with the file name */
 )
@@ -2440,13 +2455,13 @@ static FRESULT dir_find (    /* FR_OK(0):succeeded, !=0:error */
                 }
             } else {                    /* An SFN entry is found */
                 if (ord == 0 && sum == sum_sfn(dp->dir)) break;    /* LFN matched? */
-                if (!(dp->fn[NSFLAG] & NS_LOSS) && !memcmp(dp->dir, dp->fn, 11)) break;    /* SFN matched? */
+                if (!(dp->fn[NSFLAG] & NS_LOSS) && sfn_match(dp->dir, dp->fn)) break;    /* SFN matched? */
                 ord = 0xFF; dp->blk_ofs = 0xFFFFFFFF;    /* Reset LFN sequence */
             }
         }
 #else        /* Non LFN configuration */
         dp->obj.attr = dp->dir[DIR_Attr] & AM_MASK;
-        if (!(dp->dir[DIR_Attr] & AM_VOL) && !memcmp(dp->dir, dp->fn, 11)) break;    /* Is it a valid entry? */
+        if (!(dp->dir[DIR_Attr] & AM_VOL) && sfn_match(dp->dir, dp->fn)) break;    /* Is it a valid entry? */
 #endif
         res = dir_next(dp, 0);    /* Next entry */
     } while (res == FR_OK);
@@ -3288,6 +3303,45 @@ static DWORD make_rand (
 
 /* Check what the sector is */
 
+/* Halfling68k: early X68000 (Human68k/Hudson) boot sectors carry the BPB
+   at offset 18 in big-endian form instead of the DOS BPB at offset 11:
+     +18 WORD bytes/sector, +20 BYTE sectors/cluster, +21 BYTE FATs,
+     +22 WORD reserved sectors, +24 WORD root entries,
+     +26 WORD total sectors, +28 BYTE media, +29 BYTE sectors/FAT.
+   If the DOS BPB is absent but that form is present and sane, rewrite
+   the in-memory window as a DOS BPB so the normal mount path works.
+   The window is not marked dirty, so the disk itself is untouched. */
+static void x68k_bpb_translate (FATFS* fs)
+{
+    BYTE* w = fs->win;
+    WORD bps, rsvd, rootent, totsec;
+    BYTE spc, nfats, media, fatsz;
+
+    if (w[BS_JmpBoot] != 0x60) return;                    /* m68k BRA.S */
+    if (ld_word(w + BPB_BytsPerSec) == SS(fs)) return;    /* DOS BPB present */
+    bps     = (WORD)((w[18] << 8) | w[19]);
+    spc     = w[20];
+    nfats   = w[21];
+    rsvd    = (WORD)((w[22] << 8) | w[23]);
+    rootent = (WORD)((w[24] << 8) | w[25]);
+    totsec  = (WORD)((w[26] << 8) | w[27]);
+    media   = w[28];
+    fatsz   = w[29];
+    if (bps != SS(fs) || spc == 0 || (spc & (spc - 1)) != 0
+        || nfats < 1 || nfats > 2 || rsvd == 0
+        || rootent == 0 || (rootent % (SS(fs) / SZDIRE)) != 0
+        || totsec < 128 || fatsz == 0) return;
+    st_word(w + BPB_BytsPerSec, bps);
+    w[BPB_SecPerClus] = spc;
+    st_word(w + BPB_RsvdSecCnt, rsvd);
+    w[BPB_NumFATs] = nfats;
+    st_word(w + BPB_RootEntCnt, rootent);
+    st_word(w + BPB_TotSec16, totsec);
+    w[BPB_Media] = media;
+    st_word(w + BPB_FATSz16, fatsz);
+}
+
+
 static UINT check_fs (    /* 0:FAT/FAT32 VBR, 1:exFAT VBR, 2:Not FAT and valid BS, 3:Not FAT and invalid BS, 4:Disk error */
     FATFS* fs,            /* Filesystem object */
     LBA_t sect            /* Sector to load and check if it is an FAT-VBR or not */
@@ -3299,6 +3353,7 @@ static UINT check_fs (    /* 0:FAT/FAT32 VBR, 1:exFAT VBR, 2:Not FAT and valid B
 
     fs->wflag = 0; fs->winsect = (LBA_t)0 - 1;        /* Invaidate window */
     if (move_window(fs, sect) != FR_OK) return 4;    /* Load the boot sector */
+    x68k_bpb_translate(fs);    /* Halfling68k: X68000 big-endian BPB */
     sign = ld_word(fs->win + BS_55AA);
 #if FF_FS_EXFAT
     if (sign == 0xAA55 && !memcmp(fs->win + BS_JmpBoot, "\xEB\x76\x90" "EXFAT   ", 11)) return 1;    /* It is an exFAT VBR */
@@ -3509,6 +3564,7 @@ static FRESULT mount_volume (    /* FR_OK(0): successful, !=0: an error occurred
     } else
 #endif    /* FF_FS_EXFAT */
     {
+        x68k_bpb_translate(fs);    /* Halfling68k: X68000 big-endian BPB */
         if (ld_word(fs->win + BPB_BytsPerSec) != SS(fs)) return FR_NO_FILESYSTEM;    /* (BPB_BytsPerSec must be equal to the physical sector size) */
 
         fasize = ld_word(fs->win + BPB_FATSz16);        /* Number of sectors per FAT */
