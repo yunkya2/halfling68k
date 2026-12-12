@@ -1024,7 +1024,8 @@ static int dos_exec(int mode, const void *arg1, const void *arg2,
 #define ARG_L(off)    (*(const long *)((const char *)args + (off)))
 #define ARG_P(off)    ((void *)ARG_L(off))
 
-int dos_dispatch(int fn, const void *args, unsigned short *frame)
+int dos_dispatch(int fn, const void *args, unsigned short *frame,
+         const void *frame_end)
 {
     int err, idx;
     FRESULT r;
@@ -1321,7 +1322,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame)
     case 0x20:    /* _SUPER: 0=enter supervisor, else return to user */
         if (ARG_L(0) == 0) {
             frame[0] |= 0x2000;    /* SR S bit */
-            return (int)(frame + 3); /* SSP after frame */
+            return (int)frame_end;    /* SSP after CPU-specific frame */
         }
         frame[0] &= ~0x2000;
         __asm__ __volatile__("move %0,%%usp"

@@ -23,25 +23,30 @@ dos_install:
 
 dos_handler:
     movem.l    %d1-%d7/%a0-%a6, %sp@-
-    | exception frame is now at 56(%sp) (14 registers saved): SR.w, PC.l
+    | Exception frame at 56(%sp): SR.w, PC.l, then a format/vector
+    | word on 68010 and later. IOCS work $0CBC: 0=68000, 1+=newer.
     movea.l    58(%sp), %a0        | PC of the F-line instruction
     move.w    (%a0)+, %d0        | opcode $FFxx
     move.l    %a0, 58(%sp)        | return to instruction after it
     andi.l    #0x00FF, %d0        | function number (clear all of D0)
-    | argument pointer: supervisor caller -> args above the frame,
-    | user caller -> USP
-    move.w    56(%sp), %d1
-    btst    #13, %d1        | SR S bit
-    beq    1f
+    | A1 = first word after the exception frame (supervisor args,
+    | also the stack pointer returned by _SUPER).
     lea    62(%sp), %a1
-    bra    2f
-1:    move    %usp, %a1
-2:    lea    56(%sp), %a0        | exception frame (for _SUPER)
+    tst.b    0x0CBC.w
+    beq    1f
+    addq.l    #2, %a1
+1:    move.l    %a1, %sp@-        | frame end
+    | Argument pointer: supervisor caller -> after frame, user -> USP.
+    move.w    60(%sp), %d1
+    btst    #13, %d1        | SR S bit
+    bne    3f
+    move    %usp, %a1
+3:    lea    60(%sp), %a0        | exception frame (for _SUPER)
     move.l    %a0, %sp@-        | frame
     move.l    %a1, %sp@-        | args
     move.l    %d0, %sp@-        | function number
     jsr    dos_dispatch
-    lea    12(%sp), %sp
+    lea    16(%sp), %sp
     movem.l    %sp@+, %d1-%d7/%a0-%a6
     rte
 
