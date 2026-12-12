@@ -113,7 +113,7 @@ void __attribute__((noreturn)) show_fatal_exception(int vector,
     unsigned long pc;
     unsigned long sp;
     int frame_size = 14;
-    char message[48];
+    char message[80];
     int width;
 
     if (cpu == 0) {
@@ -135,7 +135,10 @@ void __attribute__((noreturn)) show_fatal_exception(int vector,
     width = sprintf(message, " %s ",
                 vector == 2 ? "Bus error" : "Address error");
     iocs_putmes(11, (96 - width) / 2, 14, width, message);
-    width = sprintf(message, " SP=$%08lX  PC=$%08lX ", sp, pc);
+    width = sprintf(message, " SP=$%08lX  PC=$%08lX  ADDR=$%08lX IR=$%04X ",
+                sp, pc,
+                cpu == 0 ? *(const unsigned long *)(frame + 2) : 0UL,
+                cpu == 0 ? *(const unsigned short *)(frame + 6) : 0);
     iocs_putmes(11, (96 - width) / 2, 15, width, message);
     for (;;)
         ;
@@ -649,7 +652,7 @@ static void mem_init(void)
 static struct mcb *mem_alloc(unsigned long size, void *owner)
 {
     struct mcb *m, *best = NULL;
-    unsigned long need = (size + 16 + 15) & ~15UL;
+    unsigned long need = ((size + 15) & ~15UL) + 16;
 
     mem_init();
     for (m = mem_head; m; m = m->next) {
@@ -753,7 +756,7 @@ static int mem_free(void *ptr)
 static int mem_setblock(void *ptr, unsigned long size)
 {
     struct mcb *m = mem_find(ptr);
-    unsigned long need = (size + 16 + 15) & ~15UL;
+    unsigned long need = ((size + 15) & ~15UL) + 16;
     unsigned long cur;
 
     if (!m)
@@ -843,6 +846,7 @@ struct exec_ctx {
 int exec_enter(struct exec_ctx *ctx, void *entry, void *usp, void *ssp,
            void *a0, void *a1, void *a2, void *a3);
 void exec_exit(struct exec_ctx *ctx, int code);
+int bus_err_copy(void *dst, const void *src, int size);
 
 #define MAX_EXEC_DEPTH    4
 static struct {
@@ -850,6 +854,8 @@ static struct {
     struct dos_psp *child_psp;
     struct dos_psp *saved_psp;
     unsigned long vectors[256];
+    int keeppr;            /* child exited via _KEEPPR: stay resident */
+    unsigned long keeppr_size;
 } exec_stack[MAX_EXEC_DEPTH];
 static int exec_depth;
 
@@ -1079,7 +1085,7 @@ static int load_program(const char *file,
        the frame end _SUPER returned.  With SSP at the very top of
        RAM that pushes the next exception frame past the RAM end
        and double-faults (seen with GRADIUS.X). */
-    psp->ssp = (char *)mcb->block_end - 0x100;
+    psp->ssp = (char *)mcb->block_end - 0x1000;
     psp->sr = 0;
     strncpy(psp->exe_path, file, sizeof psp->exe_path - 1);
     {
@@ -1113,14 +1119,37 @@ static int run_loaded(int slot)
     cur_psp = psp;
     exec_depth = depth + 1;
 
-    code = exec_enter(&exec_stack[depth].ctx, loaded[slot].entry,
+    {
+        static const unsigned char mfp_regs[] =
+            { 0x07, 0x09, 0x13, 0x15 };    /* IERA/IERB/IMRA/IMRB */
+        unsigned char saved[4];
+        int k;
+        for (k = 0; k < 4; k++)
+            saved[k] = *(volatile unsigned char *)(0xE88000 + mfp_regs[k]);
+        code = exec_enter(&exec_stack[depth].ctx, loaded[slot].entry,
               psp->usp, psp->ssp,
               mcb, loaded[slot].a1,
               loaded[slot].comline, loaded[slot].env);
 
-    /* child exited via _EXIT/_EXIT2 (cleanup done there);
-     * restore vectors and current PSP here */
-    memcpy((void *)0, exec_stack[depth].vectors, 256 * 4);
+        /* A resident driver may mask MFP sources the shell and
+         * IOCS disk/keyboard I/O need; re-enable what was on
+         * before, keeping any sources the child turned on. */
+        for (k = 0; k < 4; k++)
+            *(volatile unsigned char *)(0xE88000 + mfp_regs[k]) |= saved[k];
+    }
+
+    /* A resident program may leave the interrupt mask raised;
+     * restore it so keyboard/FDD interrupts reach the shell. */
+    __asm__ __volatile__("move %%sr,%%d0\n\t"
+                         "andi.w #0xF8FF,%%d0\n\t"
+                         "move %%d0,%%sr" : : : "d0", "cc");
+
+    /* child exited via _EXIT/_EXIT2/_KEEPPR (cleanup done there);
+     * restore vectors and current PSP here, unless the child
+     * stayed resident with _KEEPPR (its vectors and program
+     * block must remain). */
+    if (!exec_stack[depth].keeppr)
+        memcpy((void *)0, exec_stack[depth].vectors, 256 * 4);
     cur_psp = exec_stack[depth].saved_psp;
     exec_depth = depth;
     last_exit_code = code;
@@ -1130,7 +1159,22 @@ static int run_loaded(int slot)
             f_close(&handles[i].fil);
             handles[i].used = 0;
         }
-    mem_free_owner(psp);
+    if (exec_stack[depth].keeppr) {
+        /* shrink the program block to the resident size and keep
+         * it allocated; free the child's other blocks (env etc.) */
+        struct mcb *mm;
+        /* _KEEPPR size is measured from the program image start
+         * (MCB+256); mem_setblock measures from the PSP (MCB+16). */
+        mem_setblock(psp, exec_stack[depth].keeppr_size + 240);
+        for (mm = mem_head; mm; mm = mm->next)
+            if (mm->parent == psp && mm != mcb) {
+                mm->parent = NULL;
+                mem_coalesce(mm);
+            }
+        exec_stack[depth].keeppr = 0;
+    } else {
+        mem_free_owner(psp);
+    }
     return code;
 }
 
@@ -1281,6 +1325,30 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
             ;
     case 0x4D:    /* _WAIT */
         return last_exit_code;
+    case 0x31:    /* _KEEPPR: stay resident, exit with code */
+        if (exec_depth > 0) {
+            exec_stack[exec_depth - 1].keeppr = 1;
+            exec_stack[exec_depth - 1].keeppr_size =
+                (unsigned long)ARG_L(0);
+            child_exit(ARG_W(4) & 0xFF);
+        }
+        for (;;)
+            ;
+    case 0xF7: {    /* _BUS_ERR: copy, -1 if bus error */
+        unsigned long src = (unsigned long)ARG_P(0);
+        int res;
+        /* The expansion-slot area $EA0000-$EAFFFF bus-errors on
+         * hardware without a board; some emulators return 0 for
+         * supervisor reads there, so report it directly. */
+        if (src >= 0xEA0000UL && src < 0xEB0000UL &&
+            !(src >= 0xEA0100UL && src < 0xEA0300UL) &&
+            !(src >= 0xEAFF81UL && src <= 0xEAFF89UL) &&
+            src != 0xEAFFEBUL)
+            res = -1;
+        else
+            res = bus_err_copy(ARG_P(4), ARG_P(0), ARG_W(8));
+        return res;
+    }
     case 0x0D:    /* _FFLUSH */
         for (idx = 0; idx < MAX_HANDLES; idx++)
             if (handles[idx].used)
@@ -1524,7 +1592,15 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
     /* ----- memory / exec / process ----- */
     case 0x20:    /* _SUPER: 0=enter supervisor, else return to user */
         if (ARG_L(0) == 0) {
+            unsigned long usp;
             frame[0] |= 0x2000;    /* SR S bit */
+            /* The XC _dos_super wrapper does addq #4,a7 / rts after
+             * the call, with A7 now the SSP; place its return
+             * address (above the argument on the USP stack) where
+             * that RTS will pop it. */
+            __asm__ __volatile__("move %%usp,%0" : "=a"(usp));
+            *(unsigned long *)((char *)frame_end + 4) =
+                *(unsigned long *)(usp + 4);
             return (int)frame_end;    /* SSP after CPU-specific frame */
         }
         frame[0] &= ~0x2000;
@@ -1548,19 +1624,24 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
     }
     case 0x48: {    /* _MALLOC: -1 = largest free block size */
         struct mcb *m;
+        int res;
         if (ARG_L(0) < 0)
-            return (int)mem_largest_free();
-        m = mem_alloc((unsigned long)ARG_L(0), cur_psp);
-        if (!m)
-            return DOS_ERR_DENIED;
-        return (int)((char *)m + 16);
+            res = (int)mem_largest_free();
+        else {
+            m = mem_alloc((unsigned long)ARG_L(0), cur_psp);
+            res = m ? (int)((char *)m + 16) : DOS_ERR_DENIED;
+        }
+        return res;
     }
-    case 0x49:    /* _MFREE */
-        return mem_free(ARG_P(0));
-    case 0x4A:    /* _SETBLOCK */
-        if (ARG_L(4) < 0)
-            return DOS_ERR_INVALID_FN;
-        return mem_setblock(ARG_P(0), (unsigned long)ARG_L(4));
+    case 0x49: {    /* _MFREE */
+        int res = mem_free(ARG_P(0));
+        return res;
+    }
+    case 0x4A: {    /* _SETBLOCK */
+        int res = ARG_L(4) < 0 ? DOS_ERR_INVALID_FN
+                  : mem_setblock(ARG_P(0), (unsigned long)ARG_L(4));
+        return res;
+    }
     case 0x4B:    /* _EXEC */
         if (ARG_W(0) == 4)
             return dos_exec(4, ARG_P(2), NULL, NULL);

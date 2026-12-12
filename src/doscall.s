@@ -110,8 +110,56 @@ exec_exit:
     movem.l    (%a5), %d2-%d7/%a2-%a6
     jmp    (%a0)
 
+| bus_err_copy(dst, src, size): copy size bytes, return 0, or -1
+| if a bus error occurs (Human68k _BUS_ERR).  Runs in supervisor
+| mode from the DOS dispatcher.  A temporary bus-error handler
+| redirects the exception frame to the recovery path.
+    .globl    bus_err_copy
+bus_err_copy:
+    movea.l   4(%sp), %a0        | dst
+    movea.l   8(%sp), %a1        | src
+    move.w    12(%sp), %d0       | size
+    move.l    0x08.w, %sp@-      | save bus error vector
+    move.l    #bus_err_handler, 0x08.w
+    tst.w     %d0
+    beq       2f
+1:  move.b    (%a1)+, (%a0)+
+    subq.w    #1, %d0
+    bne       1b
+2:  move.l    (%sp)+, 0x08.w     | restore vector (saved value)
+    moveq     #0, %d0
+    rts
+bus_err_handler:
+    | Replace the exception frame with SR + recovery PC, then RTE.
+    move.w    (%sp), %d0         | SR
+    tst.b     0x0CBC.w           | CPU type: 0 = 68000
+    beq       1f
+    move.w    6(%sp), %d1        | format/vector word
+    andi.w    #0xF000, %d1
+    cmpi.w    #0x8000, %d1
+    beq       3f
+    cmpi.w    #0xA000, %d1
+    beq       4f
+    cmpi.w    #0xB000, %d1
+    beq       5f
+1:  lea       14(%sp), %sp       | 68000 bus error frame
+    bra       6f
+3:  lea       58(%sp), %sp       | 68010 format $8
+    bra       6f
+4:  lea       32(%sp), %sp       | 68020 format $A
+    bra       6f
+5:  lea       92(%sp), %sp       | 68020 format $B
+6:  move.l    #bus_err_recovery, %sp@-
+    move.w    %d0, %sp@-
+    rte
+bus_err_recovery:
+    move.l    (%sp)+, 0x08.w     | restore vector
+    moveq     #-1, %d0
+    rts
+
     .bss
     .balign 4
 fatal_stack:
     .space 2048
 fatal_stack_end:
+
