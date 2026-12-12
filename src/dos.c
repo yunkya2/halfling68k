@@ -925,6 +925,8 @@ static struct {
     unsigned long vectors[256];
     int keeppr;            /* child exited via _KEEPPR: stay resident */
     unsigned long keeppr_size;
+    int slot;
+    unsigned char mfp_saved[4];
 } exec_stack[MAX_EXEC_DEPTH];
 static int exec_depth;
 
@@ -1159,7 +1161,7 @@ static int load_program(const char *file,
      * (heap sizing in crt0); the initial USP is the shell's. */
     psp->stack = (char *)mcb->block_end;
     psp->usp = mem_start() + 0x10000;
-    psp->ssp = mem_start() + 0x8000;
+    psp->ssp = (void *)0x6800;    /* parent's supervisor stack */
     psp->sr = 0;
     strncpy(psp->exe_path, file, sizeof psp->exe_path - 1);
     {
@@ -1189,6 +1191,7 @@ static int run_loaded(int slot)
         return DOS_ERR_TOO_MANY;
     exec_stack[depth].child_psp = psp;
     exec_stack[depth].saved_psp = cur_psp;
+    exec_stack[depth].slot = slot;
     memcpy(exec_stack[depth].vectors, (void *)0, 256 * 4);
     cur_psp = psp;
     exec_depth = depth + 1;
@@ -1196,20 +1199,27 @@ static int run_loaded(int slot)
     {
         static const unsigned char mfp_regs[] =
             { 0x07, 0x09, 0x13, 0x15 };    /* IERA/IERB/IMRA/IMRB */
-        unsigned char saved[4];
         int k;
         for (k = 0; k < 4; k++)
-            saved[k] = *(volatile unsigned char *)(0xE88000 + mfp_regs[k]);
+            exec_stack[depth].mfp_saved[k] =
+                *(volatile unsigned char *)(0xE88000 + mfp_regs[k]);
+        /* The child keeps using the parent's supervisor stack
+         * (below $6800); run_loaded's locals may be overwritten
+         * by the child's DOS calls, so state lives in
+         * exec_stack and depth/slot are recomputed on return. */
         code = exec_enter(&exec_stack[depth].ctx, loaded[slot].entry,
-              psp->usp, psp->ssp,
+              psp->usp, 0,
               mcb, loaded[slot].a1,
               loaded[slot].comline, loaded[slot].env);
+        depth = exec_depth - 1;
+        slot = exec_stack[depth].slot;
 
         /* A resident driver may mask MFP sources the shell and
          * IOCS disk/keyboard I/O need; re-enable what was on
          * before, keeping any sources the child turned on. */
         for (k = 0; k < 4; k++)
-            *(volatile unsigned char *)(0xE88000 + mfp_regs[k]) |= saved[k];
+            *(volatile unsigned char *)(0xE88000 + mfp_regs[k]) |=
+                exec_stack[depth].mfp_saved[k];
     }
 
     psp = exec_stack[depth].child_psp;
@@ -1767,7 +1777,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         if (ARG_W(4) & (AM_VOL | AM_DIR))
             return DOS_ERR_DENIED;
         return open_common(ARG_P(0), FA_WRITE | FA_CREATE_ALWAYS);
-    case 0x6A:    /* _NEWFILE (pre-v3 numbering) */
+    case 0x5B:    /* _NEWFILE (v2 numbering) */
     case 0x8B:    /* _NEWFILE */
         if (ARG_W(4) & (AM_VOL | AM_DIR))
             return DOS_ERR_DENIED;
@@ -1907,13 +1917,13 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         return dos_files(norm_path(ARG_P(0)), ARG_P(4), ARG_W(8));
     case 0x4F:    /* _NFILES */
         return dos_nfiles(ARG_P(0));
-    case 0x65:    /* _RENAME (pre-v3 numbering) */
+    case 0x56:    /* _RENAME (v2 numbering) */
     case 0x86:    /* _RENAME */
         err = ensure_mounted_path(ARG_P(0));
         if (err)
             return err;
         return dos_err(f_rename(norm_path(ARG_P(0)), norm_path(ARG_P(4))));
-    case 0x66:    /* _FILEDATE (pre-v3 numbering) */
+    case 0x57:    /* _FILEDATE (v2 numbering) */
     case 0x87: {    /* _FILEDATE: datetime -1 = get */
         FILINFO fno;
         idx = handle_idx(ARG_W(0));
@@ -1987,11 +1997,11 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         if (ARG_W(0) == 4)
             return dos_exec(4, ARG_P(2), NULL, NULL);
         return dos_exec(ARG_W(0), ARG_P(2), ARG_P(6), ARG_P(10));
-    case 0x5F:    /* _SETPDB (pre-v3 numbering) */
+    case 0x50:    /* _SETPDB (v2 numbering) */
     case 0x80:    /* _SETPDB */
         cur_psp = ARG_P(0);
         return 0;
-    case 0x60:    /* _GETPDB (pre-v3 numbering) */
+    case 0x51:    /* _GETPDB (v2 numbering) */
     case 0x81:    /* _GETPDB */
         return (int)cur_psp;
     case 0xF0:    /* _EXITVC */
@@ -2145,10 +2155,10 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
             return DOS_ERR_IOCTRL;
         }
     }
-    case 0x61:    /* _SETENV (pre-v3 numbering) */
+    case 0x52:    /* _SETENV (v2 numbering) */
     case 0x82:    /* _SETENV */
         return DOS_ERR_INVALID_FN;    /* not implemented yet */
-    case 0x62:    /* _GETENV (pre-v3 numbering) */
+    case 0x53:    /* _GETENV (v2 numbering) */
     case 0x83: {  /* _GETENV: name, env (0 = own), buffer */
         const char *name = ARG_P(0);
         const char *env = ARG_P(4);

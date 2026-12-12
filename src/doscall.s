@@ -110,7 +110,12 @@ exec_enter:
     movea.l    24(%sp), %a1        | child A1 (program end)
     movea.l    28(%sp), %a2        | child A2 (command line)
     movea.l    32(%sp), %a3        | child A3 (environment)
-    movea.l    16(%sp), %sp        | child SSP
+    tst.l    16(%sp)            | child SSP (0 = parent's, below
+    bne    1f                   | the exec context on it)
+    lea    -0x800(%sp), %sp
+    bra    2f
+1:  movea.l    16(%sp), %sp
+2:
     movea.l    %d0, %a5        | entry address
     move.w    #0, %sr            | user mode, SP becomes USP
     jmp    (%a5)

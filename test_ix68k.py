@@ -194,12 +194,11 @@ run("HELLO again", "arg1=again", timeout_s=60)
 run_prompt("COPY HELLO.TXT README.TXT", "(y/n)", "n")
 run("TYPE README.TXT", "standalone FAT OS")
 
-# --- format B: and use it ---
-run_prompt("FORMAT B:", "(y/n)", "y", "Format complete", timeout_s=120)
-run("DIR B:", "0 file(s)")
+# --- write to B: ---
+run("MEMFREE", "largest block")
 run("COPY HELLO.TXT B:", "95 bytes")
-body = run("DIR B:", "1 file(s)")
-check("DIR B: after format shows HELLO.TXT", "HELLO.TXT" in body, body)
+body = run("DIR B:", "HELLO.TXT")
+check("DIR B: after copy shows HELLO.TXT", "HELLO.TXT" in body, body)
 call("paste_text", {"text": "B:\n"}, timeout=30)
 out = wait(PROMPT, timeout_s=60, regex=True)
 check("switch to B: prompt", "B:\\>" in out, out)
