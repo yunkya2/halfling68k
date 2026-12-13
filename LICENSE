@@ -22,7 +22,8 @@ SOFTWARE.
 
 ---
 
-Note: the FatFs code under fatfs/ is by ChaN and is distributed under its
-own license terms; see the copyright notice at the top of fatfs/ff.h and
-fatfs/00readme.txt. The MIT License above applies to the rest of this
-repository.
+Note: This software includes FatFs R0.15 by ChaN.
+Copyright (C) 2022, ChaN, all right reserved.
+FatFs is provided "AS IS" without warranty; see the FatFs license
+terms for redistribution conditions. The MIT License above applies
+to the rest of this software.
