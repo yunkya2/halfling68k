@@ -13,7 +13,9 @@
 
 void dos_mem_info(unsigned long *, unsigned long *, unsigned long *);
 
+#ifndef VERSION
 #define VERSION "0.1"
+#endif
 #define MAXCOLLECT 64
 
 static unsigned char copybuf[8192];

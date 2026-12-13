@@ -168,12 +168,12 @@ python3 mkxdf.py ディレクトリ 出力.xdf [--label ボリュームラベル
 ## リリースアーカイブ
 
 ```
-make release    # release/halfling68k-<version>.zip / .tar.gz
+make release    # release/halfling68k-<version>.zip
 ```
 
-アーカイブにはビルド済みの `sys/halfling.bin` (OS本体)、
-`sys/boot.bin` (ブートローダー)、`mkxdf.py`、README、LICENSE、
-サンプルが入る。利用者は展開して、自分のファイルを入れた
+アーカイブには起動用イメージ `halfling68k.xdf`、ビルド済みの
+`sys/halfling.bin` (OS本体)、`sys/boot.bin` (ブートローダー)、
+`mkxdf.py`、README、LICENSE、サンプルが入る。利用者は展開して、自分のファイルを入れた
 ディレクトリを `mkxdf.py` に渡すだけで起動用XDFを作れる
 (Python 3のみ必要、ツールチェイン不要)。
 8.3形式を超えるファイル名は各部分を8バイト・3バイトで切り捨てる。

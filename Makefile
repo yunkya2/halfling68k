@@ -5,13 +5,15 @@
 # -dT x68k.ld, which silently wins and links at base 0.
 # -nostartfiles/-nostdlib: we provide our own crt0 (it must capture the
 # boot drive pda_mode from D7) and minilibc, so no crt0nodos/libgloss.
-CROSS_COMPILE ?= m68k-xelf-
-CC      := $(CROSS_COMPILE)gcc
-NM      := $(CROSS_COMPILE)nm
-OBJCOPY := $(CROSS_COMPILE)objcopy
+TC      := .
+#export PATH := $(TC):$(PATH)
+CC      := m68k-xelf-gcc
+NM      := m68k-xelf-nm
+OBJCOPY := m68k-xelf-objcopy
 ELF2X   := elf2x68k.py
+VERSION := 0.1
 CFLAGS  := -m68000 -Os -ffreestanding -fno-builtin -Wall -Wextra \
-	   -Wno-unused-parameter -I fatfs -I src
+	   -Wno-unused-parameter -I fatfs -I src -DVERSION='"$(VERSION)"'
 LDFLAGS := -m68000 -nostdlib -nostartfiles -specs=x68knodos.specs
 
 SHELL_OBJS := src/crt0.o src/doscall.o src/dos.o src/shell.o src/console.o src/minilibc.o \
@@ -58,21 +60,18 @@ sample/hello.x: sample/hello.c
 halfling68k.xdf: sys/boot.bin sys/halfling.bin sample/hello.x mkxdf.py
 	mkdir -p disk
 	cp sample/hello.x disk/HELLO.X
-	python3 mkxdf.py disk halfling68k.xdf --label Halfling68k
+	python3 mkxdf.py disk halfling68k.xdf --label HALFLING
 
 clean:
 	rm -f boot/*.o boot/*.elf boot/boot.x src/*.o fatfs/*.o \
 	      halfling.elf sys/boot.bin sys/halfling.bin halfling.x halfling.x halfling68k.xdf sample/hello.x sample/hello.x.elf
-	rm -rf sys disk
 
 .PHONY: all clean release
-
-VERSION := 0.1
-release: sys/boot.bin sys/halfling.bin sample/hello.x mkxdf.py README.md LICENSE
-	rm -rf release/halfling68k-$(VERSION) release/halfling68k-$(VERSION).zip release/halfling68k-$(VERSION).tar.gz
+release: halfling68k.xdf mkxdf.py README.md LICENSE
+	rm -rf release/halfling68k-$(VERSION) release/halfling68k-$(VERSION).zip
 	mkdir -p release/halfling68k-$(VERSION)/sys release/halfling68k-$(VERSION)/sample
-	cp mkxdf.py README.md LICENSE release/halfling68k-$(VERSION)/
+	cp mkxdf.py README.md LICENSE halfling68k.xdf release/halfling68k-$(VERSION)/
 	cp sys/boot.bin sys/halfling.bin release/halfling68k-$(VERSION)/sys/
 	cp sample/hello.x release/halfling68k-$(VERSION)/sample/HELLO.X
-	cd release && zip -qr halfling68k-$(VERSION).zip halfling68k-$(VERSION) && tar czf halfling68k-$(VERSION).tar.gz halfling68k-$(VERSION)
-	@ls -la release/halfling68k-$(VERSION).zip release/halfling68k-$(VERSION).tar.gz
+	cd release && zip -qr halfling68k-$(VERSION).zip halfling68k-$(VERSION)
+	@ls -la release/halfling68k-$(VERSION).zip
