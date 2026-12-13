@@ -3,9 +3,102 @@
 
 import argparse
 from pathlib import Path
-import shutil
+import struct
 
-from mkimage import Fat12Image, ROOT_ENTRIES, SECTOR, TOTAL
+SECTOR = 1024
+TOTAL = 1232            # 77 cyl * 2 head * 8 sec
+NFATS = 2
+SPF = 2                 # sectors per FAT
+ROOT_ENTRIES = 192
+ROOT_SECTORS = ROOT_ENTRIES * 32 // SECTOR   # 6
+
+FAT_DATE = ((2026 - 1980) << 9) | (12 << 5) | 12
+FAT_TIME = (12 << 11)
+
+
+class Fat12Image:
+    def __init__(self, reserved):
+        self.reserved = reserved
+        self.img = bytearray(TOTAL * SECTOR)
+        self.data_start = reserved + NFATS * SPF + ROOT_SECTORS
+        self.nclusters = TOTAL - self.data_start
+        self.fat = [0] * (self.nclusters + 2)
+        self.fat[0] = 0xFFE          # media 0xFE
+        self.fat[1] = 0xFFF
+        self.next_cluster = 2
+        self.root = []               # list of 32-byte entries
+
+    def alloc_chain(self, data):
+        """Store data in clusters, return first cluster number."""
+        n = max(1, (len(data) + SECTOR - 1) // SECTOR)
+        first = self.next_cluster
+        for i in range(n):
+            cl = self.next_cluster
+            self.next_cluster += 1
+            self.fat[cl] = cl + 1 if i < n - 1 else 0xFFF
+            lba = self.data_start + (cl - 2)
+            chunk = data[i * SECTOR:(i + 1) * SECTOR]
+            self.img[lba * SECTOR:lba * SECTOR + len(chunk)] = chunk
+        return first
+
+    @staticmethod
+    def entry(name11, attr, cluster, size):
+        e = bytearray(32)
+        e[0:11] = name11
+        e[11] = attr
+        struct.pack_into('<H', e, 14, FAT_TIME)   # creation time
+        struct.pack_into('<H', e, 16, FAT_DATE)   # creation date
+        struct.pack_into('<H', e, 18, FAT_DATE)   # last access date
+        struct.pack_into('<H', e, 22, FAT_TIME)   # write time
+        struct.pack_into('<H', e, 24, FAT_DATE)   # write date
+        struct.pack_into('<H', e, 26, cluster)
+        struct.pack_into('<I', e, 28, size)
+        return bytes(e)
+
+    def add_file(self, entries, name11, data, attr=0x20):
+        cl = self.alloc_chain(data) if data else 0
+        entries.append(self.entry(name11, attr, cl, len(data)))
+
+    def add_dir(self, entries, name11, parent_cluster):
+        """Create a subdirectory; returns its entry list to fill.
+        The caller must call finish_dir() after adding files."""
+        cl = self.next_cluster
+        self.next_cluster += 1
+        self.fat[cl] = 0xFFF
+        entries.append(self.entry(name11, 0x10, cl, 0))
+        sub = [self.entry(b'.          ', 0x10, cl, 0),
+               self.entry(b'..         ', 0x10, parent_cluster, 0)]
+        return cl, sub
+
+    def finish_dir(self, cluster, entries):
+        data = b''.join(entries)
+        data = data.ljust(SECTOR, b'\x00')
+        lba = self.data_start + (cluster - 2)
+        self.img[lba * SECTOR:(lba + 1) * SECTOR] = data
+
+    def pack_fat(self):
+        out = bytearray(SPF * SECTOR)
+        for i, v in enumerate(self.fat):
+            off = i * 3 // 2
+            if i % 2 == 0:
+                out[off] = v & 0xFF
+                out[off + 1] = (out[off + 1] & 0xF0) | ((v >> 8) & 0x0F)
+            else:
+                out[off] = (out[off] & 0x0F) | ((v << 4) & 0xF0)
+                out[off + 1] = (v >> 4) & 0xFF
+        return bytes(out)
+
+    def finish(self):
+        fat = self.pack_fat()
+        for i in range(NFATS):
+            lba = self.reserved + i * SPF
+            self.img[lba * SECTOR:(lba + SPF) * SECTOR] = fat
+        root = b''.join(self.root).ljust(ROOT_SECTORS * SECTOR, b'\x00')
+        lba = self.reserved + NFATS * SPF
+        self.img[lba * SECTOR:(lba + ROOT_SECTORS) * SECTOR] = root
+        return bytes(self.img)
+
+
 
 
 class DirectoryImage(Fat12Image):
@@ -55,7 +148,7 @@ def short_name(filename):
 
 def add_tree(fs, directory, entries, parent_cluster, output, shell):
     for child in sorted(directory.iterdir(), key=lambda p: p.name.upper()):
-        if child.resolve() in (output, shell) or not (child.is_file() or child.is_dir()):
+        if child.resolve() in (output, shell) or child.name.upper() == "HALFLING.SYS" or not (child.is_file() or child.is_dir()):
             continue
         name = short_name(child.name)
         if any(entry[:11] == name for entry in entries):
@@ -75,6 +168,7 @@ def main():
     base = Path(__file__).resolve().parent
     parser.add_argument("--boot", type=Path, default=base / "boot/boot.bin")
     parser.add_argument("--shell", type=Path, default=base / "halfling.bin")
+    parser.add_argument("--label", help="volume label (default: none)")
     args = parser.parse_args()
 
     source = args.directory.resolve()
@@ -84,19 +178,15 @@ def main():
     boot = args.boot.read_bytes()
     if len(boot) != SECTOR:
         raise ValueError(f"boot sector must be {SECTOR} bytes")
-    candidates = [p for p in source.iterdir()
-                  if p.name.upper() == "HALFLING.SYS"]
-    if len(candidates) > 1:
-        raise ValueError("multiple HALFLING.SYS files in the source directory")
-    shell = candidates[0] if candidates else source / "HALFLING.SYS"
-    if args.shell.resolve() != shell.resolve():
-        shutil.copyfile(args.shell, shell)
+    shell = args.shell.resolve()
 
     fs = DirectoryImage(reserved=1)
     fs.img[:SECTOR] = boot
-    fs.root.append(fs.entry(b"HALFLING   ", 0x08, 0, 0))
-    fs.add_file(fs.root, short_name(shell.name), shell.read_bytes())
-    add_tree(fs, source, fs.root, 0, output, shell.resolve())
+    if args.label:
+        label = args.label.upper().encode("shift_jis")[:11].ljust(11, b" ")
+        fs.root.append(fs.entry(label, 0x08, 0, 0))
+    fs.add_file(fs.root, short_name("HALFLING.SYS"), shell.read_bytes())
+    add_tree(fs, source, fs.root, 0, output, shell)
     if len(fs.root) > ROOT_ENTRIES:
         raise ValueError("too many files in the root directory")
     image = fs.finish()

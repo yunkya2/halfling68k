@@ -54,11 +54,23 @@ halfling.x: halfling.elf
 sample/hello.x: sample/hello.c
 	$(CC) -O2 -Wall -o $@ $<
 
-halfling68k.xdf: boot/boot.bin halfling.bin sample/hello.x mkimage.py
-	python3 mkimage.py boot/boot.bin halfling.bin halfling68k.xdf
+halfling68k.xdf: boot/boot.bin halfling.bin sample/hello.x mkxdf.py
+	mkdir -p disk
+	cp sample/hello.x disk/HELLO.X
+	python3 mkxdf.py disk halfling68k.xdf --label HALFLING
 
 clean:
 	rm -f boot/*.o boot/*.elf boot/boot.bin boot/boot.x src/*.o fatfs/*.o \
 	      halfling.elf halfling.bin halfling.x halfling.x halfling68k.xdf sample/hello.x sample/hello.x.elf
 
-.PHONY: all clean
+.PHONY: all clean release
+
+VERSION := 0.1
+release: boot/boot.bin halfling.bin sample/hello.x mkxdf.py README.md LICENSE
+	rm -rf release/halfling68k-$(VERSION)
+	mkdir -p release/halfling68k-$(VERSION)/boot release/halfling68k-$(VERSION)/sample
+	cp mkxdf.py halfling.bin README.md LICENSE release/halfling68k-$(VERSION)/
+	cp boot/boot.bin release/halfling68k-$(VERSION)/boot/
+	cp sample/hello.x release/halfling68k-$(VERSION)/sample/HELLO.X
+	cd release && zip -qr halfling68k-$(VERSION).zip halfling68k-$(VERSION) && tar czf halfling68k-$(VERSION).tar.gz halfling68k-$(VERSION)
+	@ls -la release/halfling68k-$(VERSION).zip release/halfling68k-$(VERSION).tar.gz

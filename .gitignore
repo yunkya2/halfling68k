@@ -8,3 +8,7 @@ __pycache__/
 *.x
 *.xdf
 *.tmp
+
+# release staging
+disk/
+release/

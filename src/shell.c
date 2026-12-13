@@ -242,7 +242,7 @@ static void cmd_help(void)
 "  FREE [drive]      show free space\r\n"
 "  MEMFREE           show free memory\r\n"
 "  MOUNT [drive]     remount drive (after changing disks)\r\n"
-"  RUN file [args]   run .X program (DOS _EXEC)\r\n"
+"  RUN file [args]   run .X/.R program (DOS _EXEC)\r\n"
 "  CLS               clear screen\r\n"
 "  DATE              show date and time\r\n"
 "  VER               version\r\n"
@@ -712,13 +712,18 @@ static int run_program(const char *file, const char *args)
     return r;
 }
 
+static void run_batch(const char *file, const char *args);
+static int has_ext(const char *file, const char *ext);
 static void cmd_run(const char *file, const char *args)
 {
     if (!file || !*file) {
         con_puts("Usage: RUN file [args]\r\n");
         return;
     }
-    run_program(file, args);
+    if (has_ext(file, "BAT"))
+        run_batch(file, args);
+    else
+        run_program(file, args);
 }
 
 static void cmd_date(void)
@@ -770,6 +775,101 @@ static void print_prompt(void)
     con_printf("%c:\\%s> ", cur_drive_letter(), cwd);
 }
 
+static void dispatch(char *line);
+static int batch_depth;
+static int batch_echo = 1;
+
+/* Run a .BAT file: each line is dispatched as a shell command.
+ * %0 is the batch file name, %1-%9 are its arguments. */
+static void run_batch(const char *file, const char *args)
+{
+    static char bufs[4][4096];
+    static char lines[4][256];
+    char *buf, *line;
+    char argv[10][64];
+    int argc = 0, h, n, i, len, depth = batch_depth;
+
+    if (depth >= 4) {
+        con_puts("Batch nesting too deep\r\n");
+        return;
+    }
+    buf = bufs[depth];
+    line = lines[depth];
+    strncpy(argv[0], file, sizeof argv[0] - 1);
+    argv[0][sizeof argv[0] - 1] = 0;
+    if (args) {
+        const char *p = args;
+        while (*p && argc < 9) {
+            int j = 0;
+            while (*p == ' ' || *p == '\t')
+                p++;
+            if (!*p)
+                break;
+            while (*p && *p != ' ' && *p != '\t' &&
+                   j < (int)sizeof argv[0] - 1)
+                argv[argc + 1][j++] = *p++;
+            argv[argc + 1][j] = 0;
+            argc++;
+            while (*p && *p != ' ' && *p != '\t')
+                p++;
+        }
+    }
+    h = _dos_open(file, DOS_OPEN_READ);
+    if (h < 0) {
+        print_err(h);
+        return;
+    }
+    n = _dos_read(h, buf, 4095);
+    _dos_close(h);
+    if (n <= 0)
+        return;
+    buf[n] = 0;
+    batch_depth++;
+    len = 0;
+    for (i = 0; i <= n; i++) {
+        char c = buf[i];
+        if (c == '\r' || c == '\n' || c == 0x1A || c == 0) {
+            if (len > 0) {
+                char expanded[256];
+                int j, k = 0;
+                line[len] = 0;
+                for (j = 0; line[j] && k < 255; j++) {
+                    if (line[j] == '%' && line[j + 1] >= '0' &&
+                        line[j + 1] <= '9') {
+                        int idx = line[j + 1] - '0';
+                        const char *v = idx <= argc ? argv[idx] : "";
+                        while (*v && k < 255)
+                            expanded[k++] = *v++;
+                        j++;
+                    } else
+                        expanded[k++] = line[j];
+                }
+                expanded[k] = 0;
+                if (batch_echo) {
+                    print_prompt();
+                    con_printf("%s\r\n", expanded);
+                }
+                dispatch(expanded);
+                len = 0;
+            }
+            if (c == 0x1A || c == 0)
+                break;
+        } else if (len < 255) {
+            line[len++] = c;
+        }
+    }
+    batch_depth--;
+}
+
+static int has_ext(const char *file, const char *ext)
+{
+    const char *dot = NULL, *p;
+    for (p = file; *p; p++)
+        if (*p == '.')
+            dot = p;
+    return dot && !strcasecmp(dot + 1, ext);
+}
+
 /* split line into command and up to two arguments (in place) */
 static void dispatch(char *line)
 {
@@ -777,6 +877,8 @@ static void dispatch(char *line)
 
     while (*p == ' ' || *p == '\t')
         p++;
+    if (*p == '@')
+        p++;    /* batch line: suppress echo */
     if (!*p)
         return;
     cmd = p;
@@ -817,7 +919,25 @@ static void dispatch(char *line)
         return;
     }
 
-    if (!strcasecmp(cmd, "HELP") || !strcmp(cmd, "?"))
+    if (!strcasecmp(cmd, "REM"))
+        return;
+    else if (!strcasecmp(cmd, "ECHO")) {
+        if (arg1 && !strcasecmp(arg1, "ON"))
+            batch_echo = 1;
+        else if (arg1 && !strcasecmp(arg1, "OFF"))
+            batch_echo = 0;
+        else if (arg1)
+            con_printf("%s%s%s\r\n", arg1, arg2 ? " " : "",
+                       arg2 ? arg2 : "");
+        else
+            con_printf("ECHO is %s\r\n", batch_echo ? "ON" : "OFF");
+    }
+    else if (!strcasecmp(cmd, "PAUSE")) {
+        con_puts("Press any key to continue . . .");
+        con_getkey();
+        con_puts("\r\n");
+    }
+    else if (!strcasecmp(cmd, "HELP") || !strcmp(cmd, "?"))
         cmd_help();
     else if (!strcasecmp(cmd, "DIR") || !strcasecmp(cmd, "LS"))
         cmd_dir(arg1);
@@ -855,7 +975,7 @@ static void dispatch(char *line)
     else if (!strcasecmp(cmd, "RUN"))
         cmd_run(arg1, arg2);
     else if (!strcasecmp(cmd, "VER"))
-        con_printf("Halfling68k version %s (FatFs R0.15)\r\n", VERSION);
+        con_printf("Halfling68k for X680x0 version %s\r\n", VERSION);
     else {
         /* COMMAND.X style: try to run it as an .X program */
         char prog[176];
@@ -874,7 +994,17 @@ static void dispatch(char *line)
             strcpy(prog, cmd);
             strcat(prog, ".X");
         }
-        if (path_attr(prog) >= 0)
+        if (path_attr(prog) < 0 && !strchr(cmd, '.')) {
+            strcpy(prog, cmd);
+            strcat(prog, ".R");
+        }
+        if (path_attr(prog) < 0 && !strchr(cmd, '.')) {
+            strcpy(prog, cmd);
+            strcat(prog, ".BAT");
+        }
+        if (path_attr(prog) >= 0 && has_ext(prog, "BAT"))
+            run_batch(prog, args);
+        else if (path_attr(prog) >= 0)
             run_program(prog, args);
         else
             con_printf("Unknown command: %s (HELP for list)\r\n",
@@ -923,10 +1053,9 @@ int main(void)
     int r;
 
     con_cursor_on();
-    con_puts("\r\nHalfling68k version " VERSION
-         " - standalone FAT OS for X68000\r\n"
-         "FatFs R0.15 by ChaN / IOCS disk I/O - no Human68k required\r\n"
-         "Type HELP for commands.\r\n\r\n");
+    con_puts("\r\n\x1b[1mHalfling68k for X680x0\x1b[m version " VERSION "\r\n"
+         "Copyright 2026 Yuichi Nakamura (@yunkya2)\r\n"
+         "Based upon FatFs R0.15 by ChaN\r\n\r\n");
 
     r = _dos_chgdrv(0);    /* mount boot drive A: */
     if (r < 0)

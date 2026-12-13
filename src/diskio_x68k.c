@@ -127,14 +127,20 @@ static int iocs1(int fn, int d1)
 
 DWORD get_fattime(void)
 {
+    /* _DATEBIN: wwwwyyyy yyyyyyyy mmmmmmmm dddddddd
+     * _TIMEBIN: 00000000 hhhhhhhh mmmmmmmm ssssssss */
     int date = iocs1(0x55, iocs0(0x54));    /* _DATEBIN(_DATEGET) */
     int time = iocs1(0x57, iocs0(0x56));    /* _TIMEBIN(_TIMEGET) */
-    int year = (date >> 9) & 0x7F;
-    int mon = (date >> 5) & 0x0F;
-    int day = date & 0x1F;
+    int year = ((date >> 16) & 0xFFF) - 1980;
+    int mon = (date >> 8) & 0xFF;
+    int day = date & 0xFF;
+    int hour = (time >> 16) & 0xFF;
+    int min = (time >> 8) & 0xFF;
+    int sec = time & 0xFF;
 
-    if (mon < 1 || mon > 12 || day < 1 || day > 31)
+    if (mon < 1 || mon > 12 || day < 1 || day > 31 ||
+        year < 0 || year > 127)
         return ((DWORD)(2026 - 1980) << 25) | (12 << 21) | (12 << 16);
     return ((DWORD)year << 25) | ((DWORD)mon << 21) | ((DWORD)day << 16)
-        | (DWORD)(time & 0xFFFF);
+        | ((DWORD)hour << 11) | ((DWORD)min << 5) | (DWORD)(sec / 2);
 }

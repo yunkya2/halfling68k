@@ -206,6 +206,26 @@ static int conctrl_screen_mode(int mode)
 static FATFS fs[2];
 static int mounted[2];
 
+/* IOCS _B_DRVCHK with D2=8 (OS eject check): reports whether the
+ * disk was ejected since the previous check.  Returns nonzero if
+ * the disk may have been swapped. */
+static int disk_swapped(int idx)
+{
+    extern unsigned short boot_pda_mode;
+    int boot = (boot_pda_mode >> 8) & 0xFF;
+    int pda;
+    register int d0 __asm__("d0") = 0x4E;
+    register int d1 __asm__("d1");
+    register int d2 __asm__("d2") = 8;
+    if (boot < 0x90 || boot > 0x91)
+        boot = 0x90;
+    pda = idx == 0 ? boot : (boot ^ 1);
+    d1 = pda << 8;
+    __asm__ __volatile__("trap #15" : "+d"(d0), "+d"(d1), "+d"(d2)
+                 :: "cc", "memory");
+    return d0 != 0;
+}
+
 static int dos_err(FRESULT r)
 {
     switch (r) {
@@ -253,8 +273,11 @@ static int ensure_mounted_idx(int idx)
 
     if (idx < 0 || idx > 1)
         return DOS_ERR_INVALID_DRIVE;
-    if (mounted[idx])
-        return 0;
+    if (mounted[idx]) {
+        if (!disk_swapped(idx))
+            return 0;
+        mounted[idx] = 0;    /* swapped: fall through and remount */
+    }
     drv[0] = (char)('A' + idx);
     drv[1] = ':';
     drv[2] = 0;
@@ -262,6 +285,7 @@ static int ensure_mounted_idx(int idx)
     if (r != FR_OK)
         return dos_err(r);
     mounted[idx] = 1;
+    disk_swapped(idx);    /* clear the eject flag */
     return 0;
 }
 
@@ -980,8 +1004,29 @@ static int load_program(const char *file,
         return dos_err(r);
     if (read_exact(&fil, hdrbuf, 64) < 0 ||
         hdrbuf[0] != 'H' || hdrbuf[1] != 'U') {
-        f_close(&fil);
-        return DOS_ERR_INVALID_FN;    /* not an .X file */
+        /* .R: relative-address executable, no header; the
+         * whole file is the image and entry is at offset 0. */
+        const char *dot = file;
+        const char *p;
+        for (p = file; *p; p++)
+            if (*p == '.')
+                dot = p;
+        if (!(dot[0] == '.' && (dot[1] == 'R' || dot[1] == 'r') &&
+              dot[2] == 0)) {
+            f_close(&fil);
+            return DOS_ERR_INVALID_FN;    /* not an .X/.R file */
+        }
+        memset(&hdr, 0, sizeof hdr);
+        hdr.text_size = (unsigned long)f_size(&fil);
+        if (f_lseek(&fil, 64) != FR_OK) {
+            f_close(&fil);
+            return DOS_ERR_DRIVE_NOT_READY;
+        }
+        /* fall through with hdr zeroed except text_size;
+         * the 64 header bytes are part of the image and are
+         * copied after the main read below */
+        image_size = hdr.text_size;
+        goto have_header;
     }
     hdr.base = get_be32(hdrbuf + 4);
     hdr.entry = get_be32(hdrbuf + 8);
@@ -1001,6 +1046,7 @@ static int load_program(const char *file,
         f_close(&fil);
         return DOS_ERR_INVALID_FN;
     }
+have_header:
 
     if (loadaddr) {
         prog = loadaddr;
@@ -1060,7 +1106,15 @@ static int load_program(const char *file,
         prog = (char *)mcb + 256;
     }
 
-    if (read_exact(&fil, prog, image_size) < 0) {
+    if (hdr.reloc_size == 0 && hdr.data_size == 0 &&
+        hdr.bss_size == 0 && hdr.entry == 0 && hdr.base == 0) {
+        /* .R: first 64 bytes already in hdrbuf */
+        memcpy(prog, hdrbuf, image_size < 64 ? image_size : 64);
+        if (image_size > 64 &&
+            read_exact(&fil, prog + 64, image_size - 64) < 0)
+            goto read_fail;
+    } else if (read_exact(&fil, prog, image_size) < 0) {
+    read_fail:
         f_close(&fil);
         if (mcb) {
             mem_free(psp);
@@ -1676,21 +1730,8 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         }
         for (;;)
             ;
-    case 0xF7: {    /* _BUS_ERR: copy, -1 if bus error */
-        unsigned long src = (unsigned long)ARG_P(0);
-        int res;
-        /* The expansion-slot area $EA0000-$EAFFFF bus-errors on
-         * hardware without a board; some emulators return 0 for
-         * supervisor reads there, so report it directly. */
-        if (src >= 0xEA0000UL && src < 0xEB0000UL &&
-            !(src >= 0xEA0100UL && src < 0xEA0300UL) &&
-            !(src >= 0xEAFF81UL && src <= 0xEAFF89UL) &&
-            src != 0xEAFFEBUL)
-            res = -1;
-        else
-            res = bus_err_copy(ARG_P(4), ARG_P(0), ARG_W(8));
-        return res;
-    }
+    case 0xF7:    /* _BUS_ERR: copy, -1 if bus error */
+        return bus_err_copy(ARG_P(4), ARG_P(0), ARG_W(8));
     case 0x0D:    /* _FFLUSH */
         for (idx = 0; idx < MAX_HANDLES; idx++)
             if (handles[idx].used)
