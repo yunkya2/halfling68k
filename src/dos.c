@@ -17,6 +17,25 @@
 #define AM_VOL    0x08    /* volume label attribute (not in FatFs) */
 #endif
 
+/* Human68k-style device chain head.  Resident drivers such as
+ * ZMUSIC.X locate the chain by scanning memory from $6800 for the
+ * NUL device header (name at +14, attributes 0x8024 at +4) and
+ * append their own header at the end of the chain.  Provide that
+ * header so such drivers can register themselves; the chain is
+ * not otherwise used by Halfling68k. */
+struct device_header {
+    struct device_header *next;
+    unsigned short attr;
+    void *strategy;
+    void *interrupt;
+    char name[8];
+};
+static void nul_device_rts(void) {}
+struct device_header nul_device = {
+    (struct device_header *)-1, 0x8024,
+    nul_device_rts, nul_device_rts, { 'N', 'U', 'L', ' ', ' ', ' ', ' ', ' ' }
+};
+
 /* ---------- IOCS helpers ---------- */
 
 static int iocs0(int fn)
@@ -1802,8 +1821,8 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         return (int)(get_fattime() >> 16);
     case 0x2C:    /* _GETTIME */
         return (int)(get_fattime() & 0xFFFF);
-    case 0x30:    /* _VERNUM */
-        return 0x0001;
+    case 0x30:    /* _VERNUM: '68'<<16 | major<<8 | minor (3.02) */
+        return 0x36380302;
     case 0x36: {    /* _DSKFRE: drv 0=current,1=A,2=B */
         struct dos_freeinf *buf = ARG_P(2);
         DWORD nclst;
@@ -2318,8 +2337,3 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         return DOS_ERR_INVALID_FN;
     }
 }
-
-
-
-
-
