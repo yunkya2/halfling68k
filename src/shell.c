@@ -404,6 +404,8 @@ static void cmd_type(const char *arg)
             break;
         for (i = 0; i < r; i++) {
             unsigned char c = copybuf[i];
+            if (c == 0x1A)    /* EOF: stop without displaying it */
+                goto flush;
             if (c == '\n' && !prev_cr)
                 outbuf[outlen++] = '\r';
             outbuf[outlen++] = c ? (char)c : '.';
@@ -435,6 +437,7 @@ static void cmd_type(const char *arg)
             break;
         }
     }
+flush:
     if (outlen) {
         outbuf[outlen] = 0;
         con_puts(outbuf);

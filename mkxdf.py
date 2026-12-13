@@ -166,8 +166,8 @@ def main():
     parser.add_argument("directory", type=Path, help="files to put in the image")
     parser.add_argument("output", type=Path, help="output XDF file")
     base = Path(__file__).resolve().parent
-    parser.add_argument("--boot", type=Path, default=base / "boot/boot.bin")
-    parser.add_argument("--shell", type=Path, default=base / "halfling.bin")
+    parser.add_argument("--boot", type=Path, default=base / "sys/boot.bin")
+    parser.add_argument("--shell", type=Path, default=base / "sys/halfling.bin")
     parser.add_argument("--label", help="volume label (default: none)")
     args = parser.parse_args()
 

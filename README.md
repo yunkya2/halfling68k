@@ -154,12 +154,12 @@ A: が起動ディスク、B: がもう一方のフロッピー。
 elf2x68kツールチェイン (`~/workspace/x68k-dev/elf2x68k`) を使用。
 
 ```
-make            # halfling68k.xdf と halfling.bin を生成
+make            # halfling68k.xdf と sys/halfling.bin を生成
 make clean
 ```
 
 任意のディレクトリを起動可能なXDFにするには次を実行する。
-`halfling.bin` がイメージ内の `HALFLING.SYS` になり、
+`sys/halfling.bin` がイメージ内の `HALFLING.SYS` になり、
 ディレクトリ内の他のファイルもイメージに入る (元のディレクトリは変更しない)。
 
 ```
@@ -174,8 +174,8 @@ python3 mkxdf.py ディレクトリ 出力.xdf [--label ボリュームラベル
 make release    # release/halfling68k-<version>.zip / .tar.gz
 ```
 
-アーカイブにはビルド済みの `halfling.bin` (OS本体)、
-`boot/boot.bin` (ブートローダー)、`mkxdf.py`、README、LICENSE、
+アーカイブにはビルド済みの `sys/halfling.bin` (OS本体)、
+`sys/boot.bin` (ブートローダー)、`mkxdf.py`、README、LICENSE、
 サンプルが入る。利用者は展開して、自分のファイルを入れた
 ディレクトリを `mkxdf.py` に渡すだけで起動用XDFを作れる
 (Python 3のみ必要、ツールチェイン不要)。
