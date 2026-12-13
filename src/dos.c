@@ -344,6 +344,13 @@ static struct {
     char name[176];
 } handles[MAX_HANDLES];
 
+/* Fake FCBs returned by _GET_FCB_ADR: some libc startup code
+ * copies the 96-byte FCB of each standard handle and faults
+ * or exits if the call fails.  Layout follows union dos_fcb
+ * (chr/blk): dupcnt, devattr, deventry, ..., openmode at +14,
+ * name1 at +36. */
+static unsigned char fake_fcb[5 + MAX_HANDLES][96];
+
 static int alloc_handle(void)
 {
     int i;
@@ -1283,10 +1290,13 @@ have_header:
      * A stack at the end of free RAM would sit in memory the
      * program frees with _SETBLOCK and later allocations
      * would overwrite it. */
-    psp->heap = bss_end;
-    /* PSP stack field records the top of the program block
-     * (heap sizing in crt0); the initial USP is the shell's. */
-    psp->stack = (char *)mcb->block_end;
+    /* Human68k sets both heap and stack to the BSS start
+     * (verified against 3.02); crt0 code copies argv strings
+     * to the stack field address and places its heap after
+     * them, so pointing it at the block end faults when the
+     * block reaches the end of RAM. */
+    psp->heap = psp->bss;
+    psp->stack = psp->bss;
     psp->usp = mem_start() + 0x10000;
     psp->ssp = (void *)0x6800;    /* parent's supervisor stack */
     psp->sr = 0;
@@ -1869,6 +1879,46 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
     }
 
     /* ----- file I/O ----- */
+    case 0x29: {  /* _NAMESTS: flg, drive, path[65], name1[8],
+                     ext[3], name2[10] (Human68k layout) */
+        const char *name = ARG_P(0);
+        unsigned char *buf = ARG_P(4);
+        const char *p = name, *slash = NULL, *dot = NULL;
+        int i, n;
+        memset(buf, 0, 88);
+        if (p[0] && p[1] == ':') {
+            buf[1] = (p[0] | 0x20) - 'a';    /* drive 0 = A: */
+            p += 2;
+        } else {
+            buf[1] = cur_drive_idx();
+        }
+        for (const char *q = p; *q; q++)
+            if (*q == '\\' || *q == '/')
+                slash = q;
+        buf[2] = '\\';
+        if (slash) {
+            n = slash - p;
+            if (n > 62) n = 62;
+            for (i = 0; i < n; i++)
+                buf[3 + i] = p[i] == '/' ? '\\' : p[i];
+            buf[3 + n] = '\\';
+            p = slash + 1;
+        }
+        for (const char *q = p; *q; q++)
+            if (*q == '.')
+                dot = q;
+        n = dot && dot != p ? dot - p : (int)strlen(p);
+        for (i = 0; i < 8; i++)
+            buf[67 + i] = i < n ? p[i] : ' ';
+        if (n > 8) {
+            int m = n - 8;
+            if (m > 10) m = 10;
+            memcpy(buf + 78, p + 8, m);
+        }
+        for (i = 0; i < 3; i++)
+            buf[75 + i] = dot && dot[1 + i] ? dot[1 + i] : ' ';
+        return 0;
+    }
     case 0x37: {    /* _NAMECK: expand filename into buffer
                        drive[2] path[65] name[19] ext[5] */
         const char *name = ARG_P(0);
@@ -2105,24 +2155,28 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
                 return -1;    /* already supervisor */
             frame[0] |= 0x2000;    /* SR S bit */
             /* Human68k copies USP to SSP (USP itself is left
-             * unchanged) and returns the old USP, so the caller
+             * unchanged) and returns the old SSP, so the caller
              * keeps using the same stack in supervisor mode.
              * dos_handler relocates the exception frame to make
              * the RTE land with SSP = USP. */
             __asm__ __volatile__("move %%usp,%0" : "=a"(usp));
             cur_psp->usp = (void *)usp;
             dos_super_sp = usp;
-            return (int)usp;
+            return (int)frame_end;    /* old SSP */
         }
         if (!(frame[0] & 0x2000))
             return -1;    /* not supervisor */
         frame[0] &= ~0x2000;
         /* Return to user mode with USP = current SSP (the
-         * argument slot), so the caller's stack continues
-         * seamlessly; the argument is the value _SUPER(0)
-         * returned and is not otherwise used. */
+         * argument slot) and SSP restored to the argument,
+         * which is the old SSP _SUPER(0) returned.  Leaving
+         * SSP on the caller's stack instead breaks IOCS
+         * _B_SUPER, whose frame copy assumes SSP is the OS
+         * stack, separate from USP.  dos_handler relocates
+         * the exception frame below the restored SSP. */
         __asm__ __volatile__("move %0,%%usp"
                      : : "a"(frame_end));
+        dos_super_sp = ARG_L(0);
         return 0;
     case 0x25: {    /* _INTVCS: set interrupt vector */
         unsigned long *vec = (unsigned long *)0;
@@ -2329,6 +2383,52 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         default:
             return DOS_ERR_IOCTRL;
         }
+    }
+    case 0x7C:    /* _GET_FCB_ADR (v2 numbering) */
+    case 0xAC: {  /* _GET_FCB_ADR: FCB pointer for a handle */
+        int h = ARG_W(0);
+        unsigned char *fcb;
+        if (h < 0 || h >= 5 + MAX_HANDLES)
+            return DOS_ERR_BAD_HANDLE;
+        if (h >= HANDLE_BASE && !handles[h - HANDLE_BASE].used)
+            return DOS_ERR_BAD_HANDLE;
+        fcb = fake_fcb[h];
+        memset(fcb, 0, 96);
+        fcb[0] = 1;    /* dupcnt */
+        if (h < HANDLE_BASE) {
+            fcb[1] = h == 0 ? 0x81 : h <= 2 ? 0x82 : 0x80;
+            memcpy(fcb + 36, h == 0 ? "CON     " : "CON     ", 8);
+        } else {
+            const char *base = handles[h - HANDLE_BASE].name;
+            const char *slash = strrchr(base, '/');
+            int i;
+            if (slash)
+                base = slash + 1;
+            for (i = 0; i < 8 && base[i] && base[i] != '.'; i++)
+                fcb[36 + i] = base[i];
+            for (; i < 8; i++)
+                fcb[36 + i] = ' ';
+        }
+        return (int)fcb;
+    }
+    case 0x8F: {  /* _ASSIGN: virtual drive assignment */
+        /* Halfling has no virtual drives; report success so
+         * libraries that clear an assignment before loading
+         * do not treat it as a fatal error.  For _GETASSIGN
+         * (mode 0) the path is its own assignment. */
+        if (ARG_W(0) == 0) {
+            /* _GETASSIGN: a real drive reports type 0x40 and
+             * its root directory as the assignment. */
+            if (ARG_P(2) && ARG_P(6)) {
+                char *dst = ARG_P(6);
+                dst[0] = ((const char *)ARG_P(2))[0];
+                dst[1] = ':';
+                dst[2] = '\\';
+                dst[3] = 0;
+            }
+            return 0x40;
+        }
+        return DOS_ERR_INVALID_FN;
     }
     case 0x52:    /* _SETENV (v2 numbering) */
     case 0x82:    /* _SETENV */
