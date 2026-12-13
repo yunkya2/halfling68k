@@ -471,6 +471,7 @@ static struct {
     char label[16];
     int drive;            /* volume index 0/1 */
     void *owner;          /* PSP of the searching process */
+    struct dos_filbuf *buf; /* caller's search buffer */
 } searches[MAX_SEARCHES];
 
 /* The disk in drive idx was swapped: open files and searches
@@ -620,6 +621,14 @@ static int dos_files(struct dos_filbuf *buf, const char *name, int atr)
     err = ensure_mounted_path(name);
     if (err)
         return err;
+    /* A new _FILES on the same buffer replaces the old search. */
+    for (slot = 0; slot < MAX_SEARCHES; slot++)
+        if (searches[slot].used && searches[slot].owner == cur_psp &&
+            searches[slot].buf == buf) {
+            f_closedir(&searches[slot].dj);
+            searches[slot].used = 0;
+            break;
+        }
     for (slot = 0; slot < MAX_SEARCHES; slot++)
         if (!searches[slot].used)
             break;
@@ -631,6 +640,7 @@ static int dos_files(struct dos_filbuf *buf, const char *name, int atr)
         idx = cur_drive_idx();
     searches[slot].atr = atr;
     searches[slot].owner = cur_psp;
+    searches[slot].buf = buf;
     searches[slot].drive = idx;
     searches[slot].label_pending = 0;
     if (atr & AM_VOL) {
@@ -683,7 +693,8 @@ static int dos_nfiles(struct dos_filbuf *buf)
     if (buf->dirsec != SEARCH_MAGIC)
         return DOS_ERR_INVALID_FN;
     slot = buf->dirpos;
-    if (slot < 0 || slot >= MAX_SEARCHES || !searches[slot].used)
+    if (slot < 0 || slot >= MAX_SEARCHES || !searches[slot].used ||
+        searches[slot].owner != cur_psp || searches[slot].buf != buf)
         return DOS_ERR_NO_MORE;
     return search_next(slot, buf);
 }
