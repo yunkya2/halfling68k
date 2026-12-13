@@ -693,7 +693,10 @@ static struct mcb *mem_alloc(unsigned long size, void *owner)
 
     mem_init();
     for (m = mem_head; m; m = m->next) {
-        unsigned long avail = (char *)m->block_end - (char *)m;
+        unsigned long avail;
+        if ((char *)m->block_end <= (char *)m)
+            continue;    /* corrupted MCB */
+        avail = (char *)m->block_end - (char *)m;
         if (!m->parent && avail >= need &&
             (!best || avail < (unsigned long)((char *)best->block_end - (char *)best)))
             best = m;
@@ -721,7 +724,7 @@ static unsigned long mem_largest_free(void)
     unsigned long best = 0;
     mem_init();
     for (m = mem_head; m; m = m->next) {
-        if (!m->parent) {
+        if (!m->parent && (char *)m->block_end > (char *)m + 16) {
             unsigned long avail =
                 (char *)m->block_end - (char *)m - 16;
             if (avail > best)
@@ -759,7 +762,10 @@ static struct mcb *mem_alloc_largest(unsigned long minimum, void *owner)
 
     mem_init();
     for (m = mem_head; m; m = m->next) {
-        unsigned long size = (char *)m->block_end - (char *)m;
+        unsigned long size;
+        if ((char *)m->block_end <= (char *)m)
+            continue;    /* corrupted MCB: size would underflow */
+        size = (char *)m->block_end - (char *)m;
         if (!m->parent && size >= minimum && size > largest) {
             best = m;
             largest = size;
