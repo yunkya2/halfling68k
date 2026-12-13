@@ -4,6 +4,7 @@
 import argparse
 from pathlib import Path
 import struct
+import time
 
 SECTOR = 1024
 TOTAL = 1232            # 77 cyl * 2 head * 8 sec
@@ -12,8 +13,13 @@ SPF = 2                 # sectors per FAT
 ROOT_ENTRIES = 192
 ROOT_SECTORS = ROOT_ENTRIES * 32 // SECTOR   # 6
 
-FAT_DATE = ((2026 - 1980) << 9) | (12 << 5) | 12
-FAT_TIME = (12 << 11)
+def fat_datetime(mtime):
+    """Convert a Unix mtime to FAT (date, time) fields."""
+    t = time.localtime(mtime)
+    year = min(max(t.tm_year, 1980), 2107)
+    date = ((year - 1980) << 9) | (t.tm_mon << 5) | t.tm_mday
+    tm = (t.tm_hour << 11) | (t.tm_min << 5) | (t.tm_sec // 2)
+    return date, tm
 
 
 class Fat12Image:
@@ -42,32 +48,33 @@ class Fat12Image:
         return first
 
     @staticmethod
-    def entry(name11, attr, cluster, size):
+    def entry(name11, attr, cluster, size, mtime=0):
         e = bytearray(32)
         e[0:11] = name11
         e[11] = attr
-        struct.pack_into('<H', e, 14, FAT_TIME)   # creation time
-        struct.pack_into('<H', e, 16, FAT_DATE)   # creation date
-        struct.pack_into('<H', e, 18, FAT_DATE)   # last access date
-        struct.pack_into('<H', e, 22, FAT_TIME)   # write time
-        struct.pack_into('<H', e, 24, FAT_DATE)   # write date
+        date, tm = fat_datetime(mtime)
+        struct.pack_into('<H', e, 14, tm)     # creation time
+        struct.pack_into('<H', e, 16, date)   # creation date
+        struct.pack_into('<H', e, 18, date)   # last access date
+        struct.pack_into('<H', e, 22, tm)     # write time
+        struct.pack_into('<H', e, 24, date)   # write date
         struct.pack_into('<H', e, 26, cluster)
         struct.pack_into('<I', e, 28, size)
         return bytes(e)
 
-    def add_file(self, entries, name11, data, attr=0x20):
+    def add_file(self, entries, name11, data, attr=0x20, mtime=0):
         cl = self.alloc_chain(data) if data else 0
-        entries.append(self.entry(name11, attr, cl, len(data)))
+        entries.append(self.entry(name11, attr, cl, len(data), mtime))
 
-    def add_dir(self, entries, name11, parent_cluster):
+    def add_dir(self, entries, name11, parent_cluster, mtime=0):
         """Create a subdirectory; returns its entry list to fill.
         The caller must call finish_dir() after adding files."""
         cl = self.next_cluster
         self.next_cluster += 1
         self.fat[cl] = 0xFFF
-        entries.append(self.entry(name11, 0x10, cl, 0))
-        sub = [self.entry(b'.          ', 0x10, cl, 0),
-               self.entry(b'..         ', 0x10, parent_cluster, 0)]
+        entries.append(self.entry(name11, 0x10, cl, 0, mtime))
+        sub = [self.entry(b'.          ', 0x10, cl, 0, mtime),
+               self.entry(b'..         ', 0x10, parent_cluster, 0, mtime)]
         return cl, sub
 
     def finish_dir(self, cluster, entries):
@@ -108,7 +115,7 @@ class DirectoryImage(Fat12Image):
             raise ValueError("files do not fit in the XDF image")
         return super().alloc_chain(data)
 
-    def add_dir(self, entries, name11, parent_cluster):
+    def add_dir(self, entries, name11, parent_cluster, mtime=0):
         if self.next_cluster >= len(self.fat):
             raise ValueError("directories do not fit in the XDF image")
         return super().add_dir(entries, name11, parent_cluster)
@@ -154,11 +161,13 @@ def add_tree(fs, directory, entries, parent_cluster, output, shell):
         if any(entry[:11] == name for entry in entries):
             raise ValueError(f"8.3 filename collision: {child}")
         if child.is_dir():
-            cluster, sub = fs.add_dir(entries, name, parent_cluster)
+            cluster, sub = fs.add_dir(entries, name, parent_cluster,
+                                      child.stat().st_mtime)
             add_tree(fs, child, sub, cluster, output, shell)
             fs.finish_dir(cluster, sub)
         else:
-            fs.add_file(entries, name, child.read_bytes())
+            fs.add_file(entries, name, child.read_bytes(),
+                        mtime=child.stat().st_mtime)
 
 
 def main():
@@ -184,8 +193,10 @@ def main():
     fs.img[:SECTOR] = boot
     if args.label:
         label = args.label.upper().encode("shift_jis")[:11].ljust(11, b" ")
-        fs.root.append(fs.entry(label, 0x08, 0, 0))
-    fs.add_file(fs.root, short_name("HALFLING.SYS"), shell.read_bytes())
+        fs.root.append(fs.entry(label, 0x08, 0, 0,
+                                source.stat().st_mtime))
+    fs.add_file(fs.root, short_name("HALFLING.SYS"), shell.read_bytes(),
+                mtime=shell.stat().st_mtime)
     add_tree(fs, source, fs.root, 0, output, shell)
     if len(fs.root) > ROOT_ENTRIES:
         raise ValueError("too many files in the root directory")
