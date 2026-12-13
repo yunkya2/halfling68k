@@ -1574,7 +1574,78 @@ static void rnd_init(int t)
 #define CCR_Z 0x04
 #define CCR_N 0x08
 
-static int fefunc(int fn, unsigned long *regs, unsigned short *frame)
+static double fe_sin(double x)
+{
+    double term, sum;
+    int i;
+    while (x > 3.14159265358979323846) x -= 2 * 3.14159265358979323846;
+    while (x < -3.14159265358979323846) x += 2 * 3.14159265358979323846;
+    term = x; sum = x;
+    for (i = 1; i < 12; i++) {
+        term *= -x * x / ((2 * i) * (2 * i + 1));
+        sum += term;
+    }
+    return sum;
+}
+static double fe_cos(double x)
+{
+    double term = 1, sum = 1;
+    int i;
+    while (x > 3.14159265358979323846) x -= 2 * 3.14159265358979323846;
+    while (x < -3.14159265358979323846) x += 2 * 3.14159265358979323846;
+    for (i = 1; i < 12; i++) {
+        term *= -x * x / ((2 * i - 1) * (2 * i));
+        sum += term;
+    }
+    return sum;
+}
+static double fe_atan(double x)
+{
+    double term, sum;
+    int i, inv = 0;
+    if (x > 1) { x = 1 / x; inv = 1; }
+    else if (x < -1) { x = 1 / x; inv = -1; }
+    term = x; sum = x;
+    for (i = 1; i < 40; i++) {
+        term *= -x * x;
+        sum += term / (2 * i + 1);
+    }
+    if (inv > 0) sum = 3.14159265358979323846 / 2 - sum;
+    else if (inv < 0) sum = -3.14159265358979323846 / 2 - sum;
+    return sum;
+}
+static double fe_log(double x)
+{
+    double y, term, sum;
+    int i, e = 0;
+    if (x <= 0) return 0;
+    while (x > 1.5) { x /= 2; e++; }
+    while (x < 0.75) { x *= 2; e--; }
+    y = (x - 1) / (x + 1);
+    term = y; sum = y;
+    for (i = 1; i < 30; i++) {
+        term *= y * y;
+        sum += term / (2 * i + 1);
+    }
+    return 2 * sum + e * 0.69314718055994530942;
+}
+static double fe_exp(double x)
+{
+    double term = 1, sum = 1;
+    int i, e = 0;
+    while (x > 0.5) { x -= 0.69314718055994530942; e++; }
+    while (x < -0.5) { x += 0.69314718055994530942; e--; }
+    for (i = 1; i < 20; i++) {
+        term *= x / i;
+        sum += term;
+    }
+    while (e > 0) { sum *= 2; e--; }
+    while (e < 0) { sum /= 2; e++; }
+    return sum;
+}
+
+static int fefunc(int fn, unsigned long *regs, unsigned short *frame,
+                  const void *args)
 {
     long x = (long)regs[0], y = (long)regs[1];
     unsigned long ux = regs[0], uy = regs[1];
@@ -1821,6 +1892,167 @@ static int fefunc(int fn, unsigned long *regs, unsigned short *frame)
         else rnd_ptr++;
         fu.f = (float)(rnd_table[rnd_ptr] >> 8) / 16777216.0f;
         regs[0] = fu.u;
+        break;
+    }
+    case 0x36: case 0x37: case 0x38: case 0x39: case 0x3A:
+    case 0x3B: case 0x3F: case 0x41: case 0x42: case 0x43:
+    case 0x45: case 0x46: case 0x47: case 0x48: {
+        /* double sin/cos/tan/atan/log/exp/power/sinh/cosh/tanh/
+         * asin/acos/log10/log2 */
+        du.u = ((unsigned long long)regs[0] << 32) | regs[1];
+        xd = du.d;
+        du.u = ((unsigned long long)regs[2] << 32) | regs[3];
+        yd = du.d;
+        if (fn == 0x36) zd = fe_sin(xd);
+        else if (fn == 0x37) zd = fe_cos(xd);
+        else if (fn == 0x38) zd = fe_sin(xd) / fe_cos(xd);
+        else if (fn == 0x39) zd = fe_atan(xd);
+        else if (fn == 0x3A) zd = fe_log(xd);
+        else if (fn == 0x3B) zd = fe_exp(xd);
+        else if (fn == 0x3F) zd = xd <= 0 ? 0 : fe_exp(yd * fe_log(xd));
+        else if (fn == 0x41) zd = (fe_exp(xd) - fe_exp(-xd)) / 2;
+        else if (fn == 0x42) zd = (fe_exp(xd) + fe_exp(-xd)) / 2;
+        else if (fn == 0x43) { double a = fe_exp(xd), b = fe_exp(-xd); zd = (a - b) / (a + b); }
+        else if (fn == 0x45) zd = fe_atan(xd / (xd >= 1 || xd <= -1 ? 1e-30 :
+            ({ double g = 1 - xd * xd; int i; double r = g > 1 ? g : 1;
+               for (i = 0; i < 60; i++) r = (r + g / r) / 2;
+               r; })));
+        else if (fn == 0x46) zd = 3.14159265358979323846 / 2 -
+            fe_atan(xd / (xd >= 1 || xd <= -1 ? 1e-30 :
+            ({ double g = 1 - xd * xd; int i; double r = g > 1 ? g : 1;
+               for (i = 0; i < 60; i++) r = (r + g / r) / 2;
+               r; })));
+        else if (fn == 0x47) zd = fe_log(xd) / 2.30258509299404568402;
+        else zd = fe_log(xd) / 0.69314718055994530942;
+        du.d = zd;
+        regs[0] = (unsigned long)(du.u >> 32);
+        regs[1] = (unsigned long)du.u;
+        break;
+    }
+    case 0x66: case 0x67: case 0x68: case 0x69: case 0x6A:
+    case 0x6B: case 0x6F: case 0x71: case 0x72: case 0x73:
+    case 0x75: case 0x76: case 0x77: case 0x78: {
+        /* float versions of the above */
+        union { float f; unsigned long u; } fu;
+        double xf, yf;
+        fu.u = regs[0]; xf = fu.f;
+        fu.u = regs[1]; yf = fu.f;
+        if (fn == 0x66) zd = fe_sin(xf);
+        else if (fn == 0x67) zd = fe_cos(xf);
+        else if (fn == 0x68) zd = fe_sin(xf) / fe_cos(xf);
+        else if (fn == 0x69) zd = fe_atan(xf);
+        else if (fn == 0x6A) zd = fe_log(xf);
+        else if (fn == 0x6B) zd = fe_exp(xf);
+        else if (fn == 0x6F) zd = xf <= 0 ? 0 : fe_exp(yf * fe_log(xf));
+        else if (fn == 0x71) zd = (fe_exp(xf) - fe_exp(-xf)) / 2;
+        else if (fn == 0x72) zd = (fe_exp(xf) + fe_exp(-xf)) / 2;
+        else if (fn == 0x73) { double a = fe_exp(xf), b = fe_exp(-xf); zd = (a - b) / (a + b); }
+        else if (fn == 0x75) zd = fe_atan(xf / (xf >= 1 || xf <= -1 ? 1e-30 :
+            ({ double g = 1 - xf * xf; int i; double r = 1;
+               for (i = 0; i < 60; i++) r = (r + g / r) / 2;
+               r; })));
+        else if (fn == 0x76) zd = 3.14159265358979323846 / 2 -
+            fe_atan(xf / (xf >= 1 || xf <= -1 ? 1e-30 :
+            ({ double g = 1 - xf * xf; int i; double r = 1;
+               for (i = 0; i < 60; i++) r = (r + g / r) / 2;
+               r; })));
+        else if (fn == 0x77) zd = fe_log(xf) / 2.30258509299404568402;
+        else zd = fe_log(xf) / 0.69314718055994530942;
+        fu.f = (float)zd;
+        regs[0] = fu.u;
+        break;
+    }
+    case 0xE0: case 0xE1: case 0xE2: case 0xE3: case 0xE4:
+    case 0xE5: case 0xE6: case 0xE7: case 0xE8: case 0xE9:
+    case 0xEA: case 0xEB: case 0xEC: case 0xED: case 0xEE:
+    case 0xEF: case 0xF0: case 0xF1: case 0xF2: case 0xF3:
+    case 0xF4: case 0xF5: case 0xF6: case 0xF7: case 0xF8:
+    case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: {
+        /* C-stack forms: operands at (sp), (4,sp), ... */
+        unsigned long *sp = (unsigned long *)args;
+        union { float f; unsigned long u; } fu;
+        if (fn <= 0xE5) {
+            long a = (long)sp[0], b = (long)sp[1];
+            unsigned long ua = sp[0], ub = sp[1];
+            if (fn == 0xE0) sp[0] = (unsigned long)(a * b);
+            else if (fn == 0xE1) sp[0] = b ? (unsigned long)(a / b) : 0;
+            else if (fn == 0xE2) sp[0] = b ? (unsigned long)(a % b) : 0;
+            else if (fn == 0xE3) sp[0] = ua * ub;
+            else if (fn == 0xE4) sp[0] = ub ? ua / ub : 0;
+            else sp[0] = ub ? ua % ub : 0;
+            regs[0] = sp[0];
+        } else if (fn == 0xE6) {
+            du.d = (double)(long)sp[0];
+            sp[0] = (unsigned long)(du.u >> 32);
+            sp[1] = (unsigned long)du.u;
+            regs[0] = sp[0]; regs[1] = sp[1];
+        } else if (fn == 0xE7) {
+            du.u = ((unsigned long long)sp[0] << 32) | sp[1];
+            sp[0] = (unsigned long)(long)du.d;
+            regs[0] = sp[0];
+        } else if (fn == 0xE8) {
+            fu.f = (float)(long)sp[0];
+            sp[0] = fu.u; regs[0] = sp[0];
+        } else if (fn == 0xE9) {
+            fu.u = sp[0];
+            sp[0] = (unsigned long)(long)fu.f;
+            regs[0] = sp[0];
+        } else if (fn == 0xEA) {
+            fu.u = sp[0];
+            du.d = (double)fu.f;
+            sp[0] = (unsigned long)(du.u >> 32);
+            sp[1] = (unsigned long)du.u;
+            regs[0] = sp[0]; regs[1] = sp[1];
+        } else if (fn == 0xEB) {
+            du.u = ((unsigned long long)sp[0] << 32) | sp[1];
+            fu.f = (float)du.d;
+            sp[0] = fu.u; regs[0] = sp[0];
+        } else if (fn >= 0xEC && fn <= 0xF1) {
+            du.u = ((unsigned long long)sp[0] << 32) | sp[1];
+            xd = du.d;
+            du.u = ((unsigned long long)sp[2] << 32) | sp[3];
+            yd = du.d;
+            if (fn == 0xEC) {
+                ccr = xd < yd ? CCR_N | CCR_C : xd == yd ? CCR_Z : 0;
+                break;
+            }
+            zd = fn == 0xED ? xd + yd : fn == 0xEE ? xd - yd :
+                 fn == 0xEF ? xd * yd : fn == 0xF0 ? xd / yd :
+                 xd - (long)(xd / yd) * yd;
+            du.d = zd;
+            sp[0] = (unsigned long)(du.u >> 32);
+            sp[1] = (unsigned long)du.u;
+            regs[0] = sp[0]; regs[1] = sp[1];
+        } else if (fn >= 0xF2 && fn <= 0xF7) {
+            float xf, yf, zf;
+            fu.u = sp[0]; xf = fu.f;
+            fu.u = sp[1]; yf = fu.f;
+            if (fn == 0xF2) {
+                ccr = xf < yf ? CCR_N | CCR_C : xf == yf ? CCR_Z : 0;
+                break;
+            }
+            zf = fn == 0xF3 ? xf + yf : fn == 0xF4 ? xf - yf :
+                 fn == 0xF5 ? xf * yf : fn == 0xF6 ? xf / yf :
+                 xf - (long)(xf / yf) * yf;
+            fu.f = zf;
+            sp[0] = fu.u; regs[0] = sp[0];
+        } else if (fn == 0xF8) {
+            du.u = ((unsigned long long)sp[0] << 32) | sp[1];
+            ccr = du.d < 0 ? CCR_N : du.d == 0 ? CCR_Z : 0;
+        } else if (fn == 0xF9) {
+            fu.u = sp[0];
+            ccr = fu.f < 0 ? CCR_N : fu.f == 0 ? CCR_Z : 0;
+        } else if (fn == 0xFA || fn == 0xFC) {
+            du.u = ((unsigned long long)sp[0] << 32) | sp[1];
+            du.d += fn == 0xFA ? 1 : -1;
+            sp[0] = (unsigned long)(du.u >> 32);
+            sp[1] = (unsigned long)du.u;
+            regs[0] = sp[0]; regs[1] = sp[1];
+        } else {
+            fu.u = sp[0];
+            fu.f += fn == 0xFB ? 1 : -1;
+            sp[0] = fu.u; regs[0] = sp[0];
+        }
         break;
     }
     default:
@@ -2558,7 +2790,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
     }
     default:
         if (fn >= 0x100)
-            return fefunc(fn - 0x100, regs, frame);
+            return fefunc(fn - 0x100, regs, frame, args);
         show_unsupported_dos_call(fn);
         return DOS_ERR_INVALID_FN;
     }
