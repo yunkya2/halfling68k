@@ -382,12 +382,16 @@ static const char *norm_path(const char *path)
                     i++;
                 }
         }
+        while (stem > 0 && comp[stem - 1] == ' ')
+            stem--;    /* Human68k ignores padding spaces */
         memcpy(o, comp, stem);
         o += stem;
         if (dot) {
             ext = end - dot - 1;
             if (ext > 3)
                 ext = 3;
+            while (ext > 0 && dot[ext] == ' ')
+                ext--;
             *o++ = '.';
             memcpy(o, dot + 1, ext);
             o += ext;
@@ -433,7 +437,7 @@ static int handle_idx(int handle)
 
 /* ---------- file search (_FILES/_NFILES) ---------- */
 
-#define MAX_SEARCHES    4
+#define MAX_SEARCHES    16
 #define SEARCH_MAGIC    0x4653484CUL    /* "FSHL" in filbuf.dirsec */
 
 static struct {
@@ -442,6 +446,7 @@ static struct {
     int atr;        /* attribute mask */
     int label_pending;    /* volume label not yet returned */
     char label[16];
+    void *owner;          /* PSP of the searching process */
 } searches[MAX_SEARCHES];
 
 static int is_sjis_lead(unsigned char c)
@@ -582,6 +587,7 @@ static int dos_files(struct dos_filbuf *buf, const char *name, int atr)
     if (idx < 0)
         idx = cur_drive_idx();
     searches[slot].atr = atr;
+    searches[slot].owner = cur_psp;
     searches[slot].label_pending = 0;
     if (atr & AM_VOL) {
         char drv[3] = { (char)('A' + idx), ':', 0 };
@@ -954,6 +960,7 @@ static struct {
     struct dos_psp *saved_psp;
     unsigned long vectors[256];
     int keeppr;            /* child exited via _KEEPPR: stay resident */
+    int keeppr_child;      /* a nested child stayed resident */
     unsigned long keeppr_size;
     int slot;
     unsigned char mfp_saved[4];
@@ -1318,16 +1325,30 @@ static int run_loaded(int slot)
      * restore vectors and current PSP here, unless the child
      * stayed resident with _KEEPPR (its vectors and program
      * block must remain). */
-    if (!exec_stack[depth].keeppr)
-        memcpy((void *)0, exec_stack[depth].vectors, 256 * 4);
+    /* Human68k does not restore interrupt vectors on process
+     * exit: a loader may EXEC a resident driver, install API
+     * vectors pointing into it, and then exit itself. */
     cur_psp = exec_stack[depth].saved_psp;
     exec_depth = depth;
     last_exit_code = code;
     loaded[slot].mcb = NULL;
+    /* _EXEC mode 1 (load only) + mode 4 (exec only) leaves the
+     * mode-1 slot pointing at the same MCB; clear it too or the
+     * loaded[] table fills up after a few resident drivers. */
+    for (i = 0; i < MAX_LOADED; i++)
+        if (loaded[i].mcb == mcb)
+            loaded[i].mcb = NULL;
     for (i = 0; i < MAX_HANDLES; i++)
         if (handles[i].used && handles[i].owner == psp) {
             f_close(&handles[i].fil);
             handles[i].used = 0;
+        }
+    /* A search left open at exit (FILES without NFILES to
+     * exhaustion) must not leak its slot. */
+    for (i = 0; i < MAX_SEARCHES; i++)
+        if (searches[i].used && searches[i].owner == psp) {
+            f_closedir(&searches[i].dj);
+            searches[i].used = 0;
         }
     if (exec_stack[depth].keeppr) {
         /* shrink the program block to the resident size and keep
@@ -1336,10 +1357,23 @@ static int run_loaded(int slot)
         /* _KEEPPR size is measured from the program image start
          * (MCB+256); mem_setblock measures from the PSP (MCB+16). */
         mem_setblock(psp, exec_stack[depth].keeppr_size + 240);
+        /* The resident block must survive the parent process
+         * exiting too (a loader may EXEC a driver that stays
+         * resident, then exit itself): reparent it to the shell
+         * and tell the parent level not to restore vectors. */
+        mcb->parent = &shell_psp;
+        if (depth > 0)
+            exec_stack[depth - 1].keeppr_child = 1;
+        exec_stack[depth].keeppr_child = 0;
         for (mm = mem_head; mm; mm = mm->next)
             if (mm->parent == psp && mm != mcb) {
-                mm->parent = NULL;
-                mem_coalesce(mm);
+                if ((char *)mm + 16 == psp->env) {
+                    mm->parent = NULL;    /* environment block */
+                    mem_coalesce(mm);
+                } else
+                    /* Blocks the resident program allocated (e.g.
+                     * a music driver's MML buffer) stay allocated. */
+                    mm->parent = &shell_psp;
             }
         exec_stack[depth].keeppr = 0;
     } else {
@@ -2020,13 +2054,17 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
              * address (above the argument on the USP stack) where
              * that RTS will pop it. */
             __asm__ __volatile__("move %%usp,%0" : "=a"(usp));
+            cur_psp->usp = (void *)usp;
             *(unsigned long *)((char *)frame_end + 4) =
                 *(unsigned long *)(usp + 4);
             return (int)frame_end;    /* SSP after CPU-specific frame */
         }
         frame[0] &= ~0x2000;
+        /* The argument is the SSP returned by _SUPER(0); the USP
+         * to restore is the one saved when entering supervisor
+         * mode, not the argument itself. */
         __asm__ __volatile__("move %0,%%usp"
-                     : : "a"((void *)ARG_L(0)));
+                     : : "a"(cur_psp->usp));
         return 0;
     case 0x25: {    /* _INTVCS: set interrupt vector */
         unsigned long *vec = (unsigned long *)0;
@@ -2267,3 +2305,8 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         return DOS_ERR_INVALID_FN;
     }
 }
+
+
+
+
+
