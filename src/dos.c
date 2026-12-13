@@ -1006,7 +1006,7 @@ static int load_program(const char *file,
     err = ensure_mounted_path(file);
     if (err)
         return err;
-    r = f_open(&fil, file, FA_READ);
+    r = f_open(&fil, norm_path(file), FA_READ);
     if (r != FR_OK)
         return dos_err(r);
     if (read_exact(&fil, hdrbuf, 64) < 0 ||
@@ -1421,13 +1421,13 @@ static int dos_exec(int mode, const void *arg1, const void *arg2,
         char path[176];
         FILINFO fno;
         if (ensure_mounted_path(arg1) == 0 &&
-            f_stat(arg1, &fno) == FR_OK)
+            f_stat(norm_path(arg1), &fno) == FR_OK)
             return 0;
         strncpy(path, arg1, sizeof path - 5);
         path[sizeof path - 5] = 0;
         strcat(path, ".X");
         if (ensure_mounted_path(path) == 0 &&
-            f_stat(path, &fno) == FR_OK)
+            f_stat(norm_path(path), &fno) == FR_OK)
             return 0;
         return DOS_ERR_NO_FILE;
     }
