@@ -1000,6 +1000,7 @@ static struct {
     struct mcb *mcb;
     void *entry;
     void *a1;            /* program end (BSS end) */
+    void *prog;          /* program image start (entry A4) */
     char *env;
     struct dos_comline *comline;
 } loaded[MAX_LOADED];
@@ -1012,7 +1013,7 @@ struct exec_ctx {
 };
 
 int exec_enter(struct exec_ctx *ctx, void *entry, void *usp, void *ssp,
-           void *a0, void *a1, void *a2, void *a3);
+           void *a0, void *a1, void *a2, void *a3, void *a4);
 void exec_exit(struct exec_ctx *ctx, int code);
 int bus_err_copy(void *dst, const void *src, int size);
 
@@ -1062,7 +1063,7 @@ static int load_program(const char *file,
     const char *env_src = envptr;
     static const char default_env[] = "PATH=A:\\\0\0";
     char *prog, *bss_end;
-    int slot = -1, i, err;
+    int slot = -1, i, err, is_r = 0;
     FRESULT r;
 
     err = ensure_mounted_path(file);
@@ -1085,6 +1086,7 @@ static int load_program(const char *file,
             f_close(&fil);
             return DOS_ERR_INVALID_FN;    /* not an .X/.R file */
         }
+        is_r = 1;
         memset(&hdr, 0, sizeof hdr);
         hdr.text_size = (unsigned long)f_size(&fil);
         if (f_lseek(&fil, 64) != FR_OK) {
@@ -1175,8 +1177,7 @@ have_header:
         prog = (char *)mcb + 256;
     }
 
-    if (hdr.reloc_size == 0 && hdr.data_size == 0 &&
-        hdr.bss_size == 0 && hdr.entry == 0 && hdr.base == 0) {
+    if (is_r) {
         /* .R: first 64 bytes already in hdrbuf */
         memcpy(prog, hdrbuf, image_size < 64 ? image_size : 64);
         if (image_size > 64 &&
@@ -1350,6 +1351,7 @@ have_header:
     loaded[slot].mcb = mcb;
     loaded[slot].entry = prog + hdr.entry;
     loaded[slot].a1 = bss_end;
+    loaded[slot].prog = prog;
     return slot;
 }
 
@@ -1377,7 +1379,8 @@ static int run_loaded(int slot)
     code = exec_enter(&exec_stack[depth].ctx, loaded[slot].entry,
           psp->usp, 0,
           mcb, loaded[slot].a1,
-          loaded[slot].comline, loaded[slot].env);
+          loaded[slot].comline, loaded[slot].env,
+          loaded[slot].prog);
     depth = exec_depth - 1;
     slot = exec_stack[depth].slot;
 

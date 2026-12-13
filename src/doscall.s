@@ -113,11 +113,13 @@ dos_handler:
 5:  movem.l     %sp@+, %d0-%d7/%a0-%a6
     rte
 
-| exec_enter(ctx, entry, usp, ssp, a0, a1, a2, a3)
+| exec_enter(ctx, entry, usp, ssp, a0, a1, a2, a3, a4)
 | Save the caller's callee-saved registers, stack pointer and
 | return address into ctx (struct exec_ctx in dos.c), then jump
 | to the child program in user mode with its own USP/SSP and
-| entry registers A0-A3.  Does not return normally; the child's
+| entry registers A0-A4 (Human68k sets A4 to the program image
+| start; resident drivers such as ZMSC rely on it).  Does not
+| return normally; the child's
 | _EXIT/_EXIT2 calls exec_exit(), which resumes here returning
 | the exit code in D0.
 exec_enter:
@@ -138,6 +140,7 @@ exec_enter:
     movea.l     24(%sp), %a1                    | child A1 (program end)
     movea.l     28(%sp), %a2                    | child A2 (command line)
     movea.l     32(%sp), %a3                    | child A3 (environment)
+    movea.l     36(%sp), %a4                    | child A4 (program start)
     tst.l       16(%sp)                         | child SSP (0 = parent's, below
     bne         1f                              | the exec context on it)
     lea         -0x800(%sp), %sp
