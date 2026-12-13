@@ -261,6 +261,8 @@ static int cur_drive_idx(void)
     return 0;
 }
 
+static void invalidate_drive(int idx);    /* defined below */
+
 /* mount drive idx if needed; return 0 or DOS error */
 static int ensure_mounted_idx(int idx)
 {
@@ -273,6 +275,7 @@ static int ensure_mounted_idx(int idx)
         if (!disk_swapped(idx))
             return 0;
         mounted[idx] = 0;    /* swapped: fall through and remount */
+        invalidate_drive(idx);
     }
     drv[0] = (char)('A' + idx);
     drv[1] = ':';
@@ -308,6 +311,7 @@ static struct {
     FIL fil;
     int used;
     void *owner;        /* PSP of the opener */
+    int drive;          /* volume index 0/1 */
     char name[176];
 } handles[MAX_HANDLES];
 
@@ -347,6 +351,8 @@ static const char *norm_path(const char *path)
     }
     while (*p) {
         const char *comp = p, *dot = 0, *end;
+        if (o - out > 176)
+            break;    /* a component adds at most 13 bytes */
         int stem, ext, i;
         while (*p && *p != '/' && *p != '\\') {
             if (*p == '.')
@@ -385,8 +391,6 @@ static const char *norm_path(const char *path)
         }
         if (*p)
             *o++ = *p++;
-        if (o - out > 180)
-            break;
     }
     *o = 0;
     return out;
@@ -409,6 +413,9 @@ static int open_common(const char *name, BYTE mode)
         return dos_err(r);
     handles[idx].used = 1;
     handles[idx].owner = cur_psp;
+    handles[idx].drive = path_drive_idx(name);
+    if (handles[idx].drive < 0)
+        handles[idx].drive = cur_drive_idx();
     strncpy(handles[idx].name, name, sizeof handles[idx].name - 1);
     handles[idx].name[sizeof handles[idx].name - 1] = 0;
     return idx + HANDLE_BASE;
@@ -433,8 +440,28 @@ static struct {
     int atr;        /* attribute mask */
     int label_pending;    /* volume label not yet returned */
     char label[16];
+    int drive;            /* volume index 0/1 */
     void *owner;          /* PSP of the searching process */
 } searches[MAX_SEARCHES];
+
+/* The disk in drive idx was swapped: open files and searches
+ * on it refer to the old volume's clusters, so close them
+ * before remounting instead of letting writes hit the new
+ * disk at stale cluster positions. */
+static void invalidate_drive(int idx)
+{
+    int i;
+    for (i = 0; i < MAX_HANDLES; i++)
+        if (handles[i].used && handles[i].drive == idx) {
+            f_close(&handles[i].fil);
+            handles[i].used = 0;
+        }
+    for (i = 0; i < MAX_SEARCHES; i++)
+        if (searches[i].used && searches[i].drive == idx) {
+            f_closedir(&searches[i].dj);
+            searches[i].used = 0;
+        }
+}
 
 static int is_sjis_lead(unsigned char c)
 {
@@ -555,7 +582,7 @@ static int search_next(int slot, struct dos_filbuf *buf)
 
 static int dos_files(struct dos_filbuf *buf, const char *name, int atr)
 {
-    char dirbuf[160];
+    char dirbuf[200];    /* normalized path is at most ~190 */
     const char *pattern;
     int slot, err, idx;
     FILINFO fno;
@@ -575,6 +602,7 @@ static int dos_files(struct dos_filbuf *buf, const char *name, int atr)
         idx = cur_drive_idx();
     searches[slot].atr = atr;
     searches[slot].owner = cur_psp;
+    searches[slot].drive = idx;
     searches[slot].label_pending = 0;
     if (atr & AM_VOL) {
         char drv[3] = { (char)('A' + idx), ':', 0 };
@@ -933,6 +961,7 @@ struct exec_ctx {
     long regs[11];            /* d2-d7, a2-a6 */
     void *sp;
     void *pc;
+    void *usp;                /* parent USP, restored on exit */
 };
 
 int exec_enter(struct exec_ctx *ctx, void *entry, void *usp, void *ssp,
@@ -950,7 +979,6 @@ static struct {
     int keeppr_child;      /* a nested child stayed resident */
     unsigned long keeppr_size;
     int slot;
-    unsigned char mfp_saved[4];
 } exec_stack[MAX_EXEC_DEPTH];
 static int exec_depth;
 
@@ -1178,6 +1206,11 @@ have_header:
             } else
                 delta = w;
             addr += delta;
+            if ((addr & 1) || addr < (unsigned long)prog ||
+                addr + 4 > (unsigned long)prog + image_size) {
+                fail = 1;    /* corrupt relocation table */
+                break;
+            }
             *(unsigned long *)addr += delta_base;
         }
         if (fail) {
@@ -1225,8 +1258,20 @@ have_header:
         char cwd[128];
         if (f_getcwd(cwd, sizeof cwd) != FR_OK)
             strcpy(cwd, "A:/");
-        sprintf(psp->exe_path, "%s%s%s",
-                 cwd, cwd[strlen(cwd) - 1] == '/' ? "" : "/", file);
+        {
+            size_t n = strlen(cwd);
+            if (n > sizeof psp->exe_path - 1)
+                n = sizeof psp->exe_path - 1;
+            memcpy(psp->exe_path, cwd, n);
+            psp->exe_path[n] = 0;
+            if (n > 0 && psp->exe_path[n - 1] != '/' &&
+                n < sizeof psp->exe_path - 1) {
+                psp->exe_path[n++] = '/';
+                psp->exe_path[n] = 0;
+            }
+            strncat(psp->exe_path, file,
+                    sizeof psp->exe_path - 1 - strlen(psp->exe_path));
+        }
     }
     {
         char *p, *slash = 0;
@@ -1273,40 +1318,19 @@ static int run_loaded(int slot)
     cur_psp = psp;
     exec_depth = depth + 1;
 
-    {
-        static const unsigned char mfp_regs[] =
-            { 0x07, 0x09, 0x13, 0x15 };    /* IERA/IERB/IMRA/IMRB */
-        int k;
-        for (k = 0; k < 4; k++)
-            exec_stack[depth].mfp_saved[k] =
-                *(volatile unsigned char *)(0xE88000 + mfp_regs[k]);
-        /* The child keeps using the parent's supervisor stack
-         * (below $6800); run_loaded's locals may be overwritten
-         * by the child's DOS calls, so state lives in
-         * exec_stack and depth/slot are recomputed on return. */
-        code = exec_enter(&exec_stack[depth].ctx, loaded[slot].entry,
-              psp->usp, 0,
-              mcb, loaded[slot].a1,
-              loaded[slot].comline, loaded[slot].env);
-        depth = exec_depth - 1;
-        slot = exec_stack[depth].slot;
-
-        /* A resident driver may mask MFP sources the shell and
-         * IOCS disk/keyboard I/O need; re-enable what was on
-         * before, keeping any sources the child turned on. */
-        for (k = 0; k < 4; k++)
-            *(volatile unsigned char *)(0xE88000 + mfp_regs[k]) |=
-                exec_stack[depth].mfp_saved[k];
-    }
+    /* The child keeps using the parent's supervisor stack
+     * (below $6800); run_loaded's locals may be overwritten
+     * by the child's DOS calls, so state lives in
+     * exec_stack and depth/slot are recomputed on return. */
+    code = exec_enter(&exec_stack[depth].ctx, loaded[slot].entry,
+          psp->usp, 0,
+          mcb, loaded[slot].a1,
+          loaded[slot].comline, loaded[slot].env);
+    depth = exec_depth - 1;
+    slot = exec_stack[depth].slot;
 
     psp = exec_stack[depth].child_psp;
     mcb = (struct mcb *)((char *)psp - 16);
-
-    /* A resident program may leave the interrupt mask raised;
-     * restore it so keyboard/FDD interrupts reach the shell. */
-    __asm__ __volatile__("move %%sr,%%d0\n\t"
-                         "andi.w #0xF8FF,%%d0\n\t"
-                         "move %%d0,%%sr" : : : "d0", "cc");
 
     /* child exited via _EXIT/_EXIT2/_KEEPPR (cleanup done there);
      * restore vectors and current PSP here, unless the child
@@ -1762,9 +1786,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         idx = ARG_W(0);
         if (idx < 0 || idx > 1)
             return DOS_ERR_INVALID_DRIVE;
-        if (idx == 1)
-            mounted[1] = 0;    /* B: disk may have been changed */
-        err = ensure_mounted_idx(idx);
+        err = ensure_mounted_idx(idx);    /* remounts if swapped */
         if (err)
             return err;
         {
@@ -1903,6 +1925,8 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
             }
             return n;
         }
+        if (ARG_L(6) < 0)
+            return DOS_ERR_INVALID_FN;
         idx = handle_idx(ARG_W(0));
         if (idx < 0)
             return DOS_ERR_BAD_HANDLE;
@@ -1920,6 +1944,8 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
                 iocs1(0x20, (unsigned char)buf[i]);
             return len;
         }
+        if (ARG_L(6) < 0)
+            return DOS_ERR_INVALID_FN;
         idx = handle_idx(ARG_W(0));
         if (idx < 0)
             return DOS_ERR_BAD_HANDLE;

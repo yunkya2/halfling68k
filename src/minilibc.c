@@ -79,6 +79,16 @@ char *strcat(char *dst, const char *src)
     return dst;
 }
 
+char *strncat(char *dst, const char *src, size_t n)
+{
+    char *d = dst + strlen(dst);
+    size_t i;
+    for (i = 0; i < n && src[i]; i++)
+        d[i] = src[i];
+    d[i] = 0;
+    return dst;
+}
+
 int strcmp(const char *a, const char *b)
 {
     while (*a && *a == *b) {

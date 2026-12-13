@@ -104,6 +104,8 @@ exec_enter:
     lea         4(%sp), %a0
     move.l      %a0, 44(%a5)                    | SP after return address
     move.l      8(%sp), %d0                     | entry
+    move        %usp, %a1
+    move.l      %a1, 52(%a5)                    | save parent USP
     movea.l     12(%sp), %a0                    | child USP
     move        %a0, %usp
     movea.l     20(%sp), %a0                    | child A0 (MCB)
@@ -128,6 +130,8 @@ exec_exit:
     move.l      8(%sp), %d0                     | exit code
     movea.l     48(%a5), %a0                    | return PC
     movea.l     44(%a5), %sp                    | restore caller SP
+    movea.l     52(%a5), %a1
+    move        %a1, %usp                       | restore parent USP
     movem.l     (%a5), %d2-%d7/%a2-%a6
     jmp         (%a0)
 

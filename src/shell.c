@@ -198,7 +198,7 @@ static const char *split_path(const char *path, char *dirbuf)
 
 /* collect file names matching a wildcard pattern via _FILES/_NFILES.
  * Returns count, or -1 on error (message printed). */
-static char collect_names[MAXCOLLECT][13];
+static char collect_names[MAXCOLLECT][23];    /* 18+3 name + NUL */
 static int collect(const char *pattern, int want_dirs)
 {
     struct dos_filbuf fb;
@@ -451,6 +451,10 @@ static int copy_one(const char *src, const char *dst)
     int fin, fout, r = 0;
     unsigned long total = 0;
 
+    if (!strcasecmp(src, dst)) {
+        con_printf("%s: same file\r\n", src);
+        return 0;
+    }
     fin = _dos_open(src, DOS_OPEN_READ);
     if (fin < 0) {
         con_printf("%s: ", src);
@@ -475,6 +479,10 @@ static int copy_one(const char *src, const char *dst)
         r = _dos_write(fout, copybuf, br);
         if (r < 0)
             break;
+        if (r < br) {
+            r = DOS_ERR_DISK_FULL;    /* short write */
+            break;
+        }
         total += br;
         if (con_check_ctrl_c()) {
             con_puts("^C\r\n");
@@ -815,15 +823,15 @@ static void run_batch(const char *file, const char *args)
         char c = buf[i];
         if (c == '\r' || c == '\n' || c == 0x1A || c == 0) {
             if (len > 0) {
-                char expanded[256];
+                char expanded[160];
                 int j, k = 0;
                 line[len] = 0;
-                for (j = 0; line[j] && k < 255; j++) {
+                for (j = 0; line[j] && k < 159; j++) {
                     if (line[j] == '%' && line[j + 1] >= '0' &&
                         line[j + 1] <= '9') {
                         int idx = line[j + 1] - '0';
                         const char *v = idx <= argc ? argv[idx] : "";
-                        while (*v && k < 255)
+                        while (*v && k < 159)
                             expanded[k++] = *v++;
                         j++;
                     } else
@@ -839,7 +847,7 @@ static void run_batch(const char *file, const char *args)
             }
             if (c == 0x1A || c == 0)
                 break;
-        } else if (len < 255) {
+        } else if (len < 159) {
             line[len++] = c;
         }
     }
