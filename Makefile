@@ -5,11 +5,10 @@
 # -dT x68k.ld, which silently wins and links at base 0.
 # -nostartfiles/-nostdlib: we provide our own crt0 (it must capture the
 # boot drive pda_mode from D7) and minilibc, so no crt0nodos/libgloss.
-TC      := .
-#export PATH := $(TC):$(PATH)
-CC      := m68k-xelf-gcc
-NM      := m68k-xelf-nm
-OBJCOPY := m68k-xelf-objcopy
+CROSS_COMPILE ?= m68k-xelf-
+CC      := $(CROSS_COMPILE)gcc
+NM      := $(CROSS_COMPILE)nm
+OBJCOPY := $(CROSS_COMPILE)objcopy
 ELF2X   := elf2x68k.py
 CFLAGS  := -m68000 -Os -ffreestanding -fno-builtin -Wall -Wextra \
 	   -Wno-unused-parameter -I fatfs -I src
@@ -59,11 +58,12 @@ sample/hello.x: sample/hello.c
 halfling68k.xdf: sys/boot.bin sys/halfling.bin sample/hello.x mkxdf.py
 	mkdir -p disk
 	cp sample/hello.x disk/HELLO.X
-	python3 mkxdf.py disk halfling68k.xdf --label HALFLING
+	python3 mkxdf.py disk halfling68k.xdf --label Halfling68k
 
 clean:
 	rm -f boot/*.o boot/*.elf boot/boot.x src/*.o fatfs/*.o \
 	      halfling.elf sys/boot.bin sys/halfling.bin halfling.x halfling.x halfling68k.xdf sample/hello.x sample/hello.x.elf
+	rm -rf sys disk
 
 .PHONY: all clean release
 
