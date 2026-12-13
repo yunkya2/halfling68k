@@ -98,16 +98,19 @@ dos_handler:
 | _EXIT/_EXIT2 calls exec_exit(), which resumes here returning
 | the exit code in D0.
 exec_enter:
-    movea.l     4(%sp), %a5                     | ctx
-    movem.l     %d2-%d7/%a2-%a6, (%a5)
-    move.l      (%sp), 48(%a5)                  | return PC
-    lea         4(%sp), %a0
-    move.l      %a0, 44(%a5)                    | SP after return address
+    | ctx pointer in A0 (caller-saved): using A5 here would make
+    | the movem below save the ctx address instead of the
+    | caller's A5, corrupting a callee-saved register.
+    movea.l     4(%sp), %a0                     | ctx
+    movem.l     %d2-%d7/%a2-%a6, (%a0)
+    move.l      (%sp), 48(%a0)                  | return PC
+    lea         4(%sp), %a1
+    move.l      %a1, 44(%a0)                    | SP after return address
     move.l      8(%sp), %d0                     | entry
     move        %usp, %a1
-    move.l      %a1, 52(%a5)                    | save parent USP
-    movea.l     12(%sp), %a0                    | child USP
-    move        %a0, %usp
+    move.l      %a1, 52(%a0)                    | save parent USP
+    movea.l     12(%sp), %a1                    | child USP
+    move        %a1, %usp
     movea.l     20(%sp), %a0                    | child A0 (MCB)
     movea.l     24(%sp), %a1                    | child A1 (program end)
     movea.l     28(%sp), %a2                    | child A2 (command line)
