@@ -1056,7 +1056,7 @@ int main(void)
     int r;
 
     con_cursor_on();
-    con_puts("\r\n\x1b[1mHalfling68k for X680x0\x1b[m version " VERSION "\r\n"
+    con_puts("\x1b[2J\x1b[1mHalfling68k for X680x0\x1b[m version " VERSION "\r\n"
          "Copyright 2026 Yuichi Nakamura (@yunkya2)\r\n"
          "Based upon FatFs R0.15 by ChaN\r\n\r\n");
 

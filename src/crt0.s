@@ -2,26 +2,26 @@
 | (the same load address as HUMAN.SYS).
 | D7.w = IOCS pda_mode of the boot drive.
     .text
-    .globl    _start
+    .globl      _start
 _start:
     | Supervisor stack: below the OS load address $6800,
     | growing toward lower addresses, as in Human68k.
-    lea    0x6800, %sp
-    move.w    %d7, boot_pda_mode    | save boot drive pda_mode
+    lea         0x6800, %sp
+    move.w      %d7, boot_pda_mode              | save boot drive pda_mode
 
     | clear BSS
-    lea    __bss_start, %a0
-    lea    _end, %a1
-1:    cmpa.l    %a1, %a0
-    bhs    2f
-    clr.l    (%a0)+
-    bra    1b
+    lea         __bss_start, %a0
+    lea         _end, %a1
+1:          cmpa.l      %a1, %a0
+    bhs         2f
+    clr.l       (%a0)+
+    bra         1b
 2:
-    jsr    dos_install        | F-line DOS-call handler
-    jsr    main
-3:    bra    3b            | main never returns
+    jsr         dos_install                     | F-line DOS-call handler
+    jsr         main
+3:          bra         3b                      | main never returns
 
     .data
-    .globl    boot_pda_mode
+    .globl      boot_pda_mode
 boot_pda_mode:
-    .word    0x9070            | default FD0, overwritten at entry
+    .word       0x9070                          | default FD0, overwritten at entry

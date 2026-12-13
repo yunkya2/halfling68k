@@ -206,9 +206,9 @@ static int conctrl_screen_mode(int mode)
 static FATFS fs[2];
 static int mounted[2];
 
-/* IOCS _B_DRVCHK with D2=8 (OS eject check): reports whether the
- * disk was ejected since the previous check.  Returns nonzero if
- * the disk may have been swapped. */
+/* IOCS _B_DRVCHK with D2=8 (OS eject check): D0 is -1 if the
+ * disk was ejected since the previous check, 1 if not.  Returns
+ * nonzero if the disk may have been swapped. */
 static int disk_swapped(int idx)
 {
     extern unsigned short boot_pda_mode;
@@ -223,7 +223,7 @@ static int disk_swapped(int idx)
     d1 = pda << 8;
     __asm__ __volatile__("trap #15" : "+d"(d0), "+d"(d1), "+d"(d2)
                  :: "cc", "memory");
-    return d0 != 0;
+    return d0 < 0;
 }
 
 static int dos_err(FRESULT r)
