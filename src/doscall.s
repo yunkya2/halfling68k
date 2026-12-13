@@ -87,7 +87,30 @@ dos_handler:
     jsr         dos_dispatch
     lea         20(%sp), %sp
     move.l      %d0, (%sp)                      | result into saved d0
-    movem.l     %sp@+, %d0-%d7/%a0-%a6
+    tst.l       dos_super_sp
+    beq         5f
+    | _SUPER entering supervisor mode: copy the exception frame
+    | (at 60(%sp), 6 bytes on 68000, 8 on 68010+) to just below
+    | the caller's USP so the RTE returns with SSP = USP.
+    movea.l     dos_super_sp, %a0
+    lea         60(%sp), %a1
+    tst.b       0x0CBC.w
+    bne         7f
+    move.w      (%a1)+, -6(%a0)                | 68000: SR.w, PC.l
+    move.l      (%a1)+, -4(%a0)
+    bra         9f
+7:  move.w      (%a1)+, -8(%a0)                | 68010+: SR.w, PC.l,
+    move.l      (%a1)+, -6(%a0)                | format word
+    move.w      (%a1)+, -2(%a0)
+9:  movem.l     %sp@+, %d0-%d7/%a0-%a6
+    movea.l     dos_super_sp, %sp
+    clr.l       dos_super_sp
+    subq.l      #6, %sp
+    tst.b       0x0CBC.w
+    beq         8f
+    subq.l      #2, %sp
+8:  rte
+5:  movem.l     %sp@+, %d0-%d7/%a0-%a6
     rte
 
 | exec_enter(ctx, entry, usp, ssp, a0, a1, a2, a3)

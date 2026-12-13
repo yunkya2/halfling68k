@@ -321,6 +321,16 @@ static int ensure_mounted_path(const char *path)
 struct dos_psp;
 static struct dos_psp *cur_psp;    /* defined with memory manager below */
 
+/* Set by _SUPER when entering supervisor mode: dos_handler
+ * relocates the exception frame so the RTE returns with
+ * SSP = USP, as Human68k does (USP is copied to SSP). */
+unsigned long dos_super_sp;
+
+/* _INTVCS pseudo-vectors $FFF0-$FFF2 (exit / Ctrl-C / error
+ * jump targets).  Stored so programs can set and read them
+ * back; Halfling does not jump to them. */
+static unsigned long pseudo_vectors[3];
+
 /* ---------- file handles ---------- */
 
 #define MAX_HANDLES    16
@@ -2080,38 +2090,52 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
     case 0x20:    /* _SUPER: 0=enter supervisor, else return to user */
         if (ARG_L(0) == 0) {
             unsigned long usp;
+            if (frame[0] & 0x2000)
+                return -1;    /* already supervisor */
             frame[0] |= 0x2000;    /* SR S bit */
-            /* The XC _dos_super wrapper does addq #4,a7 / rts after
-             * the call, with A7 now the SSP; place its return
-             * address (above the argument on the USP stack) where
-             * that RTS will pop it. */
+            /* Human68k copies USP to SSP (USP itself is left
+             * unchanged) and returns the old USP, so the caller
+             * keeps using the same stack in supervisor mode.
+             * dos_handler relocates the exception frame to make
+             * the RTE land with SSP = USP. */
             __asm__ __volatile__("move %%usp,%0" : "=a"(usp));
             cur_psp->usp = (void *)usp;
-            *(unsigned long *)((char *)frame_end + 4) =
-                *(unsigned long *)(usp + 4);
-            return (int)frame_end;    /* SSP after CPU-specific frame */
+            dos_super_sp = usp;
+            return (int)usp;
         }
+        if (!(frame[0] & 0x2000))
+            return -1;    /* not supervisor */
         frame[0] &= ~0x2000;
-        /* The argument is the SSP returned by _SUPER(0); the USP
-         * to restore is the one saved when entering supervisor
-         * mode, not the argument itself. */
+        /* Return to user mode with USP = current SSP (the
+         * argument slot), so the caller's stack continues
+         * seamlessly; the argument is the value _SUPER(0)
+         * returned and is not otherwise used. */
         __asm__ __volatile__("move %0,%%usp"
-                     : : "a"(cur_psp->usp));
+                     : : "a"(frame_end));
         return 0;
     case 0x25: {    /* _INTVCS: set interrupt vector */
         unsigned long *vec = (unsigned long *)0;
         unsigned long old;
-        if (ARG_W(0) < 0 || ARG_W(0) > 255)
+        int v = (unsigned short)ARG_W(0);
+        if (v >= 0xFFF0 && v <= 0xFFF2) {
+            old = pseudo_vectors[v - 0xFFF0];
+            pseudo_vectors[v - 0xFFF0] = (unsigned long)ARG_P(2);
+            return (int)old;
+        }
+        if (v > 255)
             return DOS_ERR_INVALID_FN;
-        old = vec[ARG_W(0)];
-        vec[ARG_W(0)] = (unsigned long)ARG_P(2);
+        old = vec[v];
+        vec[v] = (unsigned long)ARG_P(2);
         return (int)old;
     }
     case 0x35: {    /* _INTVCG: get interrupt vector */
         unsigned long *vec = (unsigned long *)0;
-        if (ARG_W(0) < 0 || ARG_W(0) > 255)
+        int v = (unsigned short)ARG_W(0);
+        if (v >= 0xFFF0 && v <= 0xFFF2)
+            return (int)pseudo_vectors[v - 0xFFF0];
+        if (v > 255)
             return DOS_ERR_INVALID_FN;
-        return (int)vec[ARG_W(0)];
+        return (int)vec[v];
     }
     case 0x48: {    /* _MALLOC: -1 = largest free block size */
         struct mcb *m;
