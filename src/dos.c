@@ -1627,7 +1627,7 @@ static int fefunc(int fn, unsigned long *regs, unsigned short *frame)
         else rand_ptr++;
         regs[0] = rand_table[rand_ptr] & 0x7FFF;
         break;
-    case 0x0F:    /* __RND (double 0<=x<1) */
+    case 0x40:    /* __RND (double 0<=x<1) */
         if (rnd_ptr < 0) rnd_init(111);
         if (rnd_ptr == 54) { rnd_shuffle(); rnd_ptr = 0; }
         else rnd_ptr++;
@@ -1636,13 +1636,13 @@ static int fefunc(int fn, unsigned long *regs, unsigned short *frame)
         regs[1] = (unsigned long)du.u;
         break;
     case 0x10: case 0x12: case 0x14: case 0x16: {
-        /* __STOH/__STOI/__STOO/__STOB: string -> unsigned */
+        /* __STOL/__STOH/__STOO/__STOB: string -> int */
         const char *p = (const char *)regs[8];
-        int base = fn == 0x10 ? 16 : fn == 0x12 ? 10 :
+        int base = fn == 0x10 ? 10 : fn == 0x12 ? 16 :
                    fn == 0x14 ? 8 : 2;
         unsigned long v = 0;
         int any = 0, ovf = 0;
-        if (fn == 0x12 && (*p == '+' || *p == '-')) p++;
+        if (fn == 0x10 && (*p == '+' || *p == '-')) p++;
         for (;; p++) {
             int c = *p, digit;
             if (c >= '0' && c <= '9') digit = c - '0';
@@ -1661,9 +1661,9 @@ static int fefunc(int fn, unsigned long *regs, unsigned short *frame)
         break;
     }
     case 0x11: case 0x13: case 0x15: case 0x17: {
-        /* __HTOS/__ITOS/__OTOS/__BTOS: unsigned -> string */
+        /* __LTOS/__HTOS/__OTOS/__BTOS: int -> string */
         char *p = (char *)regs[8];
-        int base = fn == 0x11 ? 16 : fn == 0x13 ? 10 :
+        int base = fn == 0x11 ? 10 : fn == 0x13 ? 16 :
                    fn == 0x15 ? 8 : 2;
         char tmp[33];
         int i = 0;
@@ -1735,6 +1735,92 @@ static int fefunc(int fn, unsigned long *regs, unsigned short *frame)
         du.d = zd;
         regs[0] = (unsigned long)(du.u >> 32);
         regs[1] = (unsigned long)du.u;
+        break;
+    }
+    case 0x08: {    /* __IMUL: d0:d1 = d0*d1 unsigned */
+        unsigned long long z = (unsigned long long)ux * uy;
+        regs[0] = (unsigned long)(z >> 32);
+        regs[1] = (unsigned long)z;
+        break;
+    }
+    case 0x09:    /* __IDIV: d0=quotient, d1=remainder */
+        if (uy == 0) ccr = CCR_Z | CCR_C;
+        else { regs[0] = ux / uy; regs[1] = ux % uy; }
+        break;
+    case 0x30: case 0x31: case 0x32: case 0x33: case 0x34:
+    case 0x35: case 0x3C: case 0x3D: case 0x3E:
+    case 0x4B: case 0x4C: case 0x4D: {
+        /* double abs/ceil/fix/floor/frac/sgn/sqr/pi/npi/addone/subone/divtwo */
+        du.u = ((unsigned long long)regs[0] << 32) | regs[1];
+        xd = du.d;
+        if (fn == 0x30) zd = xd < 0 ? -xd : xd;
+        else if (fn == 0x31) { long t = (long)xd; zd = xd > t ? t + 1 : t; }
+        else if (fn == 0x32) zd = (long)xd;
+        else if (fn == 0x33) { long t = (long)xd; zd = xd < t ? t - 1 : t; }
+        else if (fn == 0x34) zd = xd - (long)xd;
+        else if (fn == 0x35) zd = xd > 0 ? 1 : xd < 0 ? -1 : 0;
+        else if (fn == 0x3C) {
+            zd = xd <= 0 ? 0 : xd;
+            if (zd > 0) { int i; double g = zd > 1 ? zd : 1;
+                for (i = 0; i < 60; i++) g = (g + zd / g) / 2;
+                zd = g; }
+        }
+        else if (fn == 0x3D) zd = 3.14159265358979323846;
+        else if (fn == 0x3E) zd = xd * 3.14159265358979323846;
+        else if (fn == 0x4B) zd = xd + 1;
+        else if (fn == 0x4C) zd = xd - 1;
+        else zd = xd / 2;
+        du.d = zd;
+        regs[0] = (unsigned long)(du.u >> 32);
+        regs[1] = (unsigned long)du.u;
+        break;
+    }
+    case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C:
+    case 0x5D: case 0x5E: case 0x5F: case 0x60: case 0x61:
+    case 0x62: case 0x63: case 0x64: case 0x65: case 0x6C:
+    case 0x6D: case 0x6E: case 0x7B: case 0x7C: case 0x7D: {
+        /* float tst/cmp/neg/add/sub/mul/div/mod/abs/ceil/fix/
+         * floor/frac/sgn/sqr/pi/npi/addone/subone/divtwo */
+        union { float f; unsigned long u; } fu;
+        float xf, yf, zf;
+        fu.u = regs[0]; xf = fu.f;
+        fu.u = regs[1]; yf = fu.f;
+        if (fn == 0x58) { ccr = xf < 0 ? CCR_N : xf == 0 ? CCR_Z : 0; break; }
+        if (fn == 0x59) { ccr = xf < yf ? CCR_N | CCR_C : xf == yf ? CCR_Z : 0; break; }
+        if (fn == 0x5A) zf = -xf;
+        else if (fn == 0x5B) zf = xf + yf;
+        else if (fn == 0x5C) zf = xf - yf;
+        else if (fn == 0x5D) zf = xf * yf;
+        else if (fn == 0x5E) zf = xf / yf;
+        else if (fn == 0x5F) zf = xf - (long)(xf / yf) * yf;
+        else if (fn == 0x60) zf = xf < 0 ? -xf : xf;
+        else if (fn == 0x61) { long t = (long)xf; zf = xf > t ? t + 1 : t; }
+        else if (fn == 0x62) zf = (long)xf;
+        else if (fn == 0x63) { long t = (long)xf; zf = xf < t ? t - 1 : t; }
+        else if (fn == 0x64) zf = xf - (long)xf;
+        else if (fn == 0x65) zf = xf > 0 ? 1 : xf < 0 ? -1 : 0;
+        else if (fn == 0x6C) {
+            zf = xf <= 0 ? 0 : xf;
+            if (zf > 0) { int i; float g = zf > 1 ? zf : 1;
+                for (i = 0; i < 40; i++) g = (g + zf / g) / 2;
+                zf = g; }
+        }
+        else if (fn == 0x6D) zf = 3.14159265358979323846f;
+        else if (fn == 0x6E) zf = xf * 3.14159265358979323846f;
+        else if (fn == 0x7B) zf = xf + 1;
+        else if (fn == 0x7C) zf = xf - 1;
+        else zf = xf / 2;
+        fu.f = zf;
+        regs[0] = fu.u;
+        break;
+    }
+    case 0x70: {    /* __FRND (float 0<=x<1) */
+        union { float f; unsigned long u; } fu;
+        if (rnd_ptr < 0) rnd_init(111);
+        if (rnd_ptr == 54) { rnd_shuffle(); rnd_ptr = 0; }
+        else rnd_ptr++;
+        fu.f = (float)(rnd_table[rnd_ptr] >> 8) / 16777216.0f;
+        regs[0] = fu.u;
         break;
     }
     default:
