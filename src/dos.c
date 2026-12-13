@@ -1290,13 +1290,15 @@ have_header:
      * A stack at the end of free RAM would sit in memory the
      * program frees with _SETBLOCK and later allocations
      * would overwrite it. */
-    /* Human68k sets both heap and stack to the BSS start
-     * (verified against 3.02); crt0 code copies argv strings
-     * to the stack field address and places its heap after
-     * them, so pointing it at the block end faults when the
-     * block reaches the end of RAM. */
+    /* Human68k sets heap to the BSS start and stack to the
+     * BSS end (verified against 3.02 with a 64 KiB BSS);
+     * crt0 code copies argv strings to the stack field
+     * address and places its heap after them, so pointing
+     * it at the block end faults when the block reaches the
+     * end of RAM, and pointing it at the BSS start puts the
+     * stack inside a large BSS. */
     psp->heap = psp->bss;
-    psp->stack = psp->bss;
+    psp->stack = prog + image_size + hdr.bss_size;
     psp->usp = mem_start() + 0x10000;
     psp->ssp = (void *)0x6800;    /* parent's supervisor stack */
     psp->sr = 0;
