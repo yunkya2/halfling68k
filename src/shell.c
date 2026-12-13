@@ -11,9 +11,7 @@
 #include "dos.h"
 #include "minilibc.h"
 
-/* MOUNT has no Human68k DOS equivalent: plain helper in dos.c */
 void dos_mem_info(unsigned long *, unsigned long *, unsigned long *);
-int dos_remount(int letter);
 
 #define VERSION "0.1"
 #define MAXCOLLECT 64
@@ -241,7 +239,6 @@ static void cmd_help(void)
 "  RMDIR dir         remove empty directory\r\n"
 "  FREE [drive]      show free space\r\n"
 "  MEMFREE           show free memory\r\n"
-"  MOUNT [drive]     remount drive (after changing disks)\r\n"
 "  RUN file [args]   run .X/.R program (DOS _EXEC)\r\n"
 "  CLS               clear screen\r\n"
 "  DATE              show date and time\r\n"
@@ -678,23 +675,6 @@ static void cmd_free(const char *arg)
            (unsigned long)fi.max * fi.sec * (fi.byte / 1024));
 }
 
-static void cmd_mount(const char *arg)
-{
-    int letter = drive_arg(arg);
-    int r;
-
-    if (letter < 'A' || letter > 'B') {
-        con_puts("Invalid drive\r\n");
-        return;
-    }
-    r = dos_remount(letter);
-    if (r < 0)
-        con_printf("Drive %c: cannot mount (%s)\r\n",
-               letter, err_text(r));
-    else
-        con_printf("Drive %c: mounted\r\n", letter);
-}
-
 /* run an .X program via DOS _EXEC; args is the command line string */
 static int run_program(const char *file, const char *args)
 {
@@ -969,8 +949,6 @@ static void dispatch(char *line)
                    "largest block %lu KB\r\n",
                    freeb / 1024, total / 1024, largest / 1024);
     }
-    else if (!strcasecmp(cmd, "MOUNT"))
-        cmd_mount(arg1);
     else if (!strcasecmp(cmd, "CLS"))
         con_cls();
     else if (!strcasecmp(cmd, "DATE") || !strcasecmp(cmd, "TIME"))

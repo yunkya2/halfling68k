@@ -131,7 +131,7 @@ exec_exit:
     movem.l     (%a5), %d2-%d7/%a2-%a6
     jmp         (%a0)
 
-| bus_err_copy(dst, src, size): copy size bytes, return 0, or -1
+| bus_err_copy(dst, src, size): copy size bytes, return 0, or 2
 | if a bus error occurs (Human68k _BUS_ERR).  Runs in supervisor
 | mode from the DOS dispatcher.  A temporary bus-error handler
 | redirects the exception frame to the recovery path.
@@ -139,7 +139,7 @@ exec_exit:
 bus_err_copy:
     movea.l     4(%sp), %a0                     | dst
     movea.l     8(%sp), %a1                     | src
-    move.w      12(%sp), %d0                    | size
+    move.w      14(%sp), %d0                    | size (low word of int arg)
     move.l      0x08.w, %sp@-                   | save bus error vector
     move.l      #bus_err_handler, 0x08.w
     tst.w       %d0
@@ -152,9 +152,13 @@ bus_err_copy:
     rts
 bus_err_handler:
     | Replace the exception frame with SR + recovery PC, then RTE.
-    move.w      (%sp), %d0                      | SR
     tst.b       0x0CBC.w                        | CPU type: 0 = 68000
-    beq         1f
+    beq         7f
+    move.w      (%sp), %d0                      | SR (68010+ frame)
+    bra         8f
+7:          move.w      8(%sp), %d0            | SR (68000 frame: SSW/addr/IR/SR/PC)
+    bra         1f
+8:
     move.w      6(%sp), %d1                     | format/vector word
     andi.w      #0xF000, %d1
     cmpi.w      #0x8000, %d1
@@ -175,7 +179,7 @@ bus_err_handler:
     rte
 bus_err_recovery:
     move.l      (%sp)+, 0x08.w                  | restore vector
-    moveq       #-1, %d0
+    moveq       #2, %d0                         | Human68k: 2 = bus error
     rts
 
     .bss

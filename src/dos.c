@@ -6,10 +6,6 @@
  * address).  Character I/O goes to IOCS ROM services; file I/O
  * goes to FatFs volumes A: (boot floppy) and B: (other floppy),
  * mounted lazily on first access.
- *
- * MOUNT has no Human68k DOS equivalent, so it is
- * a plain C helper (dos_remount) for the shell, not
- * F-line calls.
  */
 #include "../fatfs/ff.h"
 #include "../fatfs/diskio.h"
@@ -297,15 +293,6 @@ static int ensure_mounted_path(const char *path)
         return DOS_ERR_INVALID_DRIVE;
     if (idx < 0)
         idx = cur_drive_idx();
-    return ensure_mounted_idx(idx);
-}
-
-int dos_remount(int letter)
-{
-    int idx = letter - 'A';
-    if (idx < 0 || idx > 1)
-        return DOS_ERR_INVALID_DRIVE;
-    mounted[idx] = 0;
     return ensure_mounted_idx(idx);
 }
 
@@ -1764,7 +1751,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         }
         for (;;)
             ;
-    case 0xF7:    /* _BUS_ERR: copy, -1 if bus error */
+    case 0xF7:    /* _BUS_ERR: copy, 2 if bus error */
         return bus_err_copy(ARG_P(4), ARG_P(0), ARG_W(8));
     case 0x0D:    /* _FFLUSH */
         for (idx = 0; idx < MAX_HANDLES; idx++)
