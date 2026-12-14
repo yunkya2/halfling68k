@@ -67,10 +67,10 @@ clean:
 	      halfling.elf sys/boot.bin sys/halfling.bin halfling.x halfling.x halfling68k.xdf sample/hello.x sample/hello.x.elf
 
 .PHONY: all clean release
-release: halfling68k.xdf mkxdf.py README.md LICENSE
+release: halfling68k.xdf mkxdf.py README.md COMPATIBILITY.md LICENSE
 	rm -rf release/halfling68k-$(VERSION) release/halfling68k-$(VERSION).zip
 	mkdir -p release/halfling68k-$(VERSION)/sys release/halfling68k-$(VERSION)/sample
-	cp mkxdf.py README.md LICENSE halfling68k.xdf release/halfling68k-$(VERSION)/
+	cp mkxdf.py README.md COMPATIBILITY.md LICENSE halfling68k.xdf release/halfling68k-$(VERSION)/
 	cp sys/boot.bin sys/halfling.bin release/halfling68k-$(VERSION)/sys/
 	cp sample/hello.x release/halfling68k-$(VERSION)/sample/HELLO.X
 	cd release && zip -qr halfling68k-$(VERSION).zip halfling68k-$(VERSION)
