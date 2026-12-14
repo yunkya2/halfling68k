@@ -1004,15 +1004,20 @@ static void dispatch(char *line)
     }
 }
 
-/* Run A:\AUTOEXEC.BAT if present, COMMAND.X style: each line is
+/* Run AUTOEXEC.BAT from the boot drive if present, COMMAND.X style: each line is
    echoed after the prompt and dispatched as a shell command. */
-static void run_autoexec(void)
+static void run_autoexec(int boot_idx)
 {
     static char buf[1024];
     static char line[160];
+    char path[16];
     int h, n, i, len;
 
-    h = _dos_open("A:\\AUTOEXEC.BAT", DOS_OPEN_READ);
+    path[0] = 'A' + boot_idx;
+    path[1] = ':';
+    path[2] = '\\';
+    strcpy(path + 3, "AUTOEXEC.BAT");
+    h = _dos_open(path, DOS_OPEN_READ);
     if (h < 0)
         return;
     n = _dos_read(h, buf, sizeof buf - 1);
@@ -1050,11 +1055,18 @@ int main(void)
          "Copyright 2026 Yuichi Nakamura (@yunkya2)\r\n"
          "Based upon FatFs R0.15 by ChaN\r\n\r\n");
 
-    r = _dos_chgdrv(0);    /* mount boot drive A: */
-    if (r < 0)
-        con_printf("Drive A: cannot mount (%s)\r\n", err_text(r));
-    else
-        run_autoexec();
+    {
+        extern unsigned short boot_pda_mode;
+        int boot = (boot_pda_mode >> 8) & 0xFF;
+        int boot_idx = boot == 0x91 ? 1 : 0;    /* A:=FD0, B:=FD1 */
+
+        r = _dos_chgdrv(boot_idx);    /* current drive = boot drive */
+        if (r < 0)
+            con_printf("Drive %c: cannot mount (%s)\r\n",
+                   'A' + boot_idx, err_text(r));
+        else
+            run_autoexec(boot_idx);
+    }
 
     for (;;) {
         print_prompt();

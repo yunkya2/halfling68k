@@ -255,15 +255,10 @@ static int mounted[2];
  * nonzero if the disk may have been swapped. */
 static int disk_swapped(int idx)
 {
-    extern unsigned short boot_pda_mode;
-    int boot = (boot_pda_mode >> 8) & 0xFF;
-    int pda;
     register int d0 __asm__("d0") = 0x4E;
     register int d1 __asm__("d1");
     register int d2 __asm__("d2") = 8;
-    if (boot < 0x90 || boot > 0x91)
-        boot = 0x90;
-    pda = idx == 0 ? boot : (boot ^ 1);
+    int pda = idx == 0 ? 0x90 : 0x91;    /* A:=FD0, B:=FD1 */
     d1 = pda << 8;
     __asm__ __volatile__("trap #15" : "+d"(d0), "+d"(d1), "+d"(d2)
                  :: "cc", "memory");

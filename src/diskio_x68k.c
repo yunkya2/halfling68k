@@ -13,17 +13,16 @@
 #include "../fatfs/ff.h"
 #include "../fatfs/diskio.h"
 
-extern unsigned short boot_pda_mode;    /* set by crt0 from boot sector */
 
 #define SECTOR_SIZE    1024
 #define TOTAL_SECTORS    1232        /* 77 cyl * 2 head * 8 sec */
 
+/* Drive letters are fixed to the physical drives, as in
+ * Human68k: A: is FD0 and B: is FD1, whichever drive the
+ * system was booted from. */
 static int pda_of(BYTE pdrv)
 {
-    int boot = (boot_pda_mode >> 8) & 0xFF;
-    if (boot < 0x90 || boot > 0x91)
-        boot = 0x90;        /* booted from something else: A:=FD0 */
-    return pdrv == 0 ? boot : (boot ^ 1);
+    return pdrv == 0 ? 0x90 : 0x91;
 }
 
 static int iocs_disk(int fn, int pda_mode, int pos, int size, void *buf)
