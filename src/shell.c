@@ -10,13 +10,11 @@
 #include "console.h"
 #include "dos.h"
 #include "minilibc.h"
+#include "version.h"
 
 void dos_mem_info(unsigned long *, unsigned long *, unsigned long *);
 void dos_table_init(void);
 
-#ifndef VERSION
-#define VERSION "0.1"
-#endif
 #define MAXCOLLECT 64
 
 static unsigned char copybuf[8192];

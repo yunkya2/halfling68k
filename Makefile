@@ -11,9 +11,9 @@ CC      := m68k-xelf-gcc
 NM      := m68k-xelf-nm
 OBJCOPY := m68k-xelf-objcopy
 ELF2X   := elf2x68k.py
-VERSION := 0.1
+VERSION := $(shell git describe --tags --always 2>/dev/null || echo unknown)
 CFLAGS  := -m68000 -Os -ffreestanding -fno-builtin -Wall -Wextra \
-	   -Wno-unused-parameter -I fatfs -I src -DVERSION='"$(VERSION)"'
+	   -Wno-unused-parameter -I fatfs -I src -I sys
 LDFLAGS := -m68000 -nostdlib -nostartfiles -specs=x68knodos.specs
 
 SHELL_OBJS := src/crt0.o src/doscall.o src/dos.o src/fefunc.o src/shell.o src/console.o src/minilibc.o \
@@ -48,6 +48,14 @@ sys/halfling.bin: halfling.elf
 halfling.x: halfling.elf
 	$(ELF2X) halfling.elf -o $@
 
+sys/version.h: FORCE
+	@mkdir -p sys
+	@printf '#define VERSION "%s"\n' '$(VERSION)' > $@.tmp
+	@cmp -s $@.tmp $@ || mv $@.tmp $@
+	@rm -f $@.tmp
+
+src/shell.o: sys/version.h
+
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -64,9 +72,9 @@ halfling68k.xdf: sys/boot.bin sys/halfling.bin sample/hello.x mkxdf.py
 
 clean:
 	rm -f boot/*.o boot/*.elf boot/boot.x src/*.o fatfs/*.o \
-	      halfling.elf sys/boot.bin sys/halfling.bin halfling.x halfling.x halfling68k.xdf sample/hello.x sample/hello.x.elf
+	      halfling.elf sys/boot.bin sys/halfling.bin sys/version.h halfling.x halfling.x halfling68k.xdf sample/hello.x sample/hello.x.elf
 
-.PHONY: all clean release
+.PHONY: all clean release FORCE
 release: halfling68k.xdf mkxdf.py README.md COMPATIBILITY.md LICENSE
 	rm -rf release/halfling68k-$(VERSION) release/halfling68k-$(VERSION).zip
 	mkdir -p release/halfling68k-$(VERSION)/sys release/halfling68k-$(VERSION)/sample
