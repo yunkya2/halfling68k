@@ -22,7 +22,14 @@ dos_install:
     move.l      #address_error_handler, 0x0C.w
     tst.b       0x0CBC.w                        | 0 = 68000
     beq         1f
-    move.l      0x20.w, privilege_prev
+    | dos_install runs at boot, before any resident program, so
+    | the previous vector is the ROM default, which carries the
+    | vector number in its top byte (e.g. $08FF0770).  Mask it
+    | off here so chaining a genuine privilege violation jumps
+    | to a valid 68030 address instead of bus-erroring.
+    move.l      0x20.w, %d0
+    andi.l      #0x00FFFFFF, %d0
+    move.l      %d0, privilege_prev
     move.l      #privilege_handler, 0x20.w       | privilege violation (vector 8)
 1:
     move.l      #dos_handler, 0x2C.w            | F-line exception vector (11)
@@ -260,4 +267,5 @@ bus_err_recovery:
 fatal_stack:
     .space      2048
 fatal_stack_end:
+
 
