@@ -17,6 +17,16 @@ _start:
     clr.l       (%a0)+
     bra         1b
 2:
+    | Clear the Human68k work area $1C00-$1FFF: Halfling does
+    | not use it, and programs must not observe values left
+    | behind by a previously booted Human68k.
+    lea         0x1C00, %a0
+    lea         0x2000, %a1
+4:          cmpa.l      %a1, %a0
+    bhs         5f
+    clr.l       (%a0)+
+    bra         4b
+5:
     jsr         dos_install                     | F-line DOS-call handler
     jsr         main
 3:          bra         3b                      | main never returns
