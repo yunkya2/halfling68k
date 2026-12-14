@@ -16,7 +16,7 @@ CFLAGS  := -m68000 -Os -ffreestanding -fno-builtin -Wall -Wextra \
 	   -Wno-unused-parameter -I fatfs -I src -DVERSION='"$(VERSION)"'
 LDFLAGS := -m68000 -nostdlib -nostartfiles -specs=x68knodos.specs
 
-SHELL_OBJS := src/crt0.o src/doscall.o src/dos.o src/shell.o src/console.o src/minilibc.o \
+SHELL_OBJS := src/crt0.o src/doscall.o src/dos.o src/fefunc.o src/shell.o src/console.o src/minilibc.o \
 	      src/diskio_x68k.o fatfs/ff.o
 
 all: halfling68k.xdf
