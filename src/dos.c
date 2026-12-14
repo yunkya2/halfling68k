@@ -32,8 +32,17 @@ struct device_header {
     char name[8];
 };
 static void nul_device_rts(void) {}
+/* Device header chain, as resident drivers expect to find it:
+ * they search memory for the NUL header and walk the next
+ * pointers until a header whose next is -1, then link their
+ * own header there.  NUL must therefore not be the last
+ * header itself, or the walk loads -1 as an address. */
+static struct device_header con_device = {
+    (struct device_header *)-1, 0x8013,
+    nul_device_rts, nul_device_rts, { 'C', 'O', 'N', ' ', ' ', ' ', ' ', ' ' }
+};
 struct device_header nul_device = {
-    (struct device_header *)-1, 0x8024,
+    &con_device, 0x8024,
     nul_device_rts, nul_device_rts, { 'N', 'U', 'L', ' ', ' ', ' ', ' ', ' ' }
 };
 
@@ -2011,16 +2020,20 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
             return DOS_ERR_INVALID_FN;
         return (int)abs_read(v * 4);
     }
-    case 0x48: {    /* _MALLOC: -1 = largest free block size */
+    case 0x48: {    /* _MALLOC */
         struct mcb *m;
-        int res;
+        /* Human68k returns $81xxxxxx when the requested size
+         * cannot be allocated, where xxxxxx is the largest
+         * allocatable size; programs pass -1 to query it and
+         * then allocate that size (measured on Human68k 3.02:
+         * both -1 and $7FFFFFFF return $817CA900 in an 8 MiB
+         * configuration). */
         if (ARG_L(0) < 0)
-            res = (int)mem_largest_free();
-        else {
-            m = mem_alloc((unsigned long)ARG_L(0), cur_psp);
-            res = m ? (int)((char *)m + 16) : DOS_ERR_DENIED;
-        }
-        return res;
+            return (int)(0x81000000UL | mem_largest_free());
+        m = mem_alloc((unsigned long)ARG_L(0), cur_psp);
+        if (!m)
+            return (int)(0x81000000UL | mem_largest_free());
+        return (int)((char *)m + 16);
     }
     case 0x49: {    /* _MFREE */
         int res = mem_free(ARG_P(0));
