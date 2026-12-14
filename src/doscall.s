@@ -20,11 +20,18 @@
 dos_install:
     move.l      #bus_error_handler, 0x08.w
     move.l      #address_error_handler, 0x0C.w
+    tst.b       0x0CBC.w                        | 0 = 68000
+    beq         1f
+    move.l      0x20.w, privilege_prev
+    move.l      #privilege_handler, 0x20.w       | privilege violation (vector 8)
+1:
     move.l      #dos_handler, 0x2C.w            | F-line exception vector (11)
     rts
 
     .data
 fline_prev:
+    .long       0
+privilege_prev:
     .long       0
 dos_hook_target:
     .long       0
@@ -51,6 +58,25 @@ fatal_error_handler:
     move.l      %d0, %sp@-
     jsr         show_fatal_exception
 1:          bra         1b
+
+privilege_handler:
+    | On 68030, some $FExx/$FFxx opcodes (including DOS
+    | _SETBLOCK, $FF4A) are decoded as privileged coprocessor
+    | instructions instead of reaching the F-line vector.
+    | Keep the exception frame intact and preserve caller registers.
+    move.l      %a0, %sp@-
+    move.l      %d0, %sp@-
+    movea.l     10(%sp), %a0                    | faulting PC in format-0 frame
+    move.w      (%a0), %d0
+    cmpi.w      #0xFE00, %d0
+    blo         1f
+    move.l      %sp@+, %d0
+    movea.l     %sp@+, %a0
+    bra         dos_handler
+1:  move.l      %sp@+, %d0
+    movea.l     %sp@+, %a0
+    move.l      privilege_prev, %sp@-          | chain other violations
+    rts
 
 dos_handler:
     movem.l     %d0-%d7/%a0-%a6, %sp@-
