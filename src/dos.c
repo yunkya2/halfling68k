@@ -745,14 +745,25 @@ static int dos_getchar(void)
  * recorded in SRAM at $ED0008.  The OS stack grows below $6800.
  * Blocks carry a 16-byte Human68k-style header (MCB: prev, parent/owner,
  * block end, next); the usable area follows it.  For a program
- * block the PSP is at MCB+16 and the image at MCB+256. */
+ * block the PSP is at MCB+16 and the image at MCB+256.
+ *
+ * Like Human68k, the MCB chain holds allocated blocks only; free
+ * memory is the gaps between a block's end and the next block (or
+ * the RAM end).  There is no free-block MCB: a program may use the
+ * memory above its block as scratch after _SETBLOCK shrinks it
+ * (PCM8A copies its initialization code there), and allocator
+ * metadata stored in that area would be overwritten.  Verified
+ * against Human68k 3.02: _SETBLOCK shrink only moves block_end
+ * (next stays NULL at the tail), _MALLOC then allocates in the
+ * gap with its MCB at the previous block_end, and _MFREE unlinks
+ * the block from the chain. */
 extern char _end;            /* end of shell BSS */
 #define SRAM_RAM_END    (*(volatile const unsigned long *)0xED0008UL)
 #define MAX_RAM_END     0xC00000UL
 
 struct mcb {
     struct mcb *prev;
-    void *parent;            /* owner PSP, NULL = free */
+    void *parent;            /* owner PSP */
     void *block_end;
     struct mcb *next;
 };
@@ -761,6 +772,7 @@ static struct dos_psp shell_psp;
 /* cur_psp declared above; initialized in dos_init_psp() */
 static int mem_ready;
 static struct mcb *mem_head;
+static char *mem_ram_end;
 static int last_exit_code;
 
 static char *mem_start(void)
@@ -779,6 +791,7 @@ static void mem_init(void)
     if (end < 0x100000UL || end > MAX_RAM_END ||
         end < (unsigned long)mem_start() + 16)
         return;
+    mem_ram_end = (char *)end;
     /* Allocate the shell's own block first (64 KiB, stack at
      * its end; see crt0.s), like COMMAND.X under Human68k.
      * Child processes use the free memory after it. */
@@ -786,46 +799,56 @@ static void mem_init(void)
     mem_head->prev = NULL;
     mem_head->parent = &shell_psp;
     mem_head->block_end = mem_start() + 0x10000;
-    mem_head->next = (struct mcb *)mem_head->block_end;
-    mem_head->next->prev = mem_head;
-    mem_head->next->parent = NULL;
-    mem_head->next->block_end = (void *)end;
-    mem_head->next->next = NULL;
+    mem_head->next = NULL;
+}
+
+/* free gap after block m: [block_end, next MCB or RAM end) */
+static char *mem_gap_end(struct mcb *m)
+{
+    return m->next ? (char *)m->next : mem_ram_end;
+}
+
+static void mem_unlink(struct mcb *m)
+{
+    if (m->prev)
+        m->prev->next = m->next;
+    else
+        mem_head = m->next;
+    if (m->next)
+        m->next->prev = m->prev;
 }
 
 /* allocate a block with at least `size` usable bytes for owner;
- * returns MCB or NULL.  size < 0: return largest free usable size
- * encoded as a pointer-sized integer via *out_size instead. */
+ * returns MCB or NULL. */
 static struct mcb *mem_alloc(unsigned long size, void *owner)
 {
     struct mcb *m, *best = NULL;
     unsigned long need = ((size + 15) & ~15UL) + 16;
+    unsigned long best_size = 0;
 
     mem_init();
     for (m = mem_head; m; m = m->next) {
+        char *gap = (char *)m->block_end;
         unsigned long avail;
-        if ((char *)m->block_end <= (char *)m)
-            continue;    /* corrupted MCB */
-        avail = (char *)m->block_end - (char *)m;
-        if (!m->parent && avail >= need &&
-            (!best || avail < (unsigned long)((char *)best->block_end - (char *)best)))
+        if (mem_gap_end(m) <= gap)
+            continue;
+        avail = mem_gap_end(m) - gap;
+        if (avail >= need && (!best || avail < best_size)) {
             best = m;
+            best_size = avail;
+        }
     }
     if (!best)
         return NULL;
-    if ((unsigned long)((char *)best->block_end - (char *)best) > need + 32) {
-        struct mcb *rest = (struct mcb *)((char *)best + need);
-        rest->prev = best;
-        rest->parent = NULL;
-        rest->block_end = best->block_end;
-        rest->next = best->next;
-        if (rest->next)
-            rest->next->prev = rest;
-        best->next = rest;
-        best->block_end = rest;
-    }
-    best->parent = owner;
-    return best;
+    m = (struct mcb *)best->block_end;
+    m->prev = best;
+    m->parent = owner;
+    m->block_end = (char *)m + need;
+    m->next = best->next;
+    if (m->next)
+        m->next->prev = m;
+    best->next = m;
+    return m;
 }
 
 static unsigned long mem_largest_free(void)
@@ -834,9 +857,9 @@ static unsigned long mem_largest_free(void)
     unsigned long best = 0;
     mem_init();
     for (m = mem_head; m; m = m->next) {
-        if (!m->parent && (char *)m->block_end > (char *)m + 16) {
-            unsigned long avail =
-                (char *)m->block_end - (char *)m - 16;
+        char *gap = (char *)m->block_end;
+        if (mem_gap_end(m) > gap + 16) {
+            unsigned long avail = mem_gap_end(m) - gap - 16;
             if (avail > best)
                 best = avail;
         }
@@ -844,8 +867,6 @@ static unsigned long mem_largest_free(void)
     return best;
 }
 
-/* Give a process the largest contiguous free block.  Keep the size
- * check here so an image cannot overlap its own stack. */
 /* total/free/largest-free usable bytes for the MEMFREE command */
 void dos_mem_info(unsigned long *total, unsigned long *free_bytes,
                   unsigned long *largest)
@@ -853,18 +874,23 @@ void dos_mem_info(unsigned long *total, unsigned long *free_bytes,
     struct mcb *m;
     mem_init();
     *total = *free_bytes = *largest = 0;
+    if (!mem_head)
+        return;
+    *total = mem_ram_end - mem_start();
     for (m = mem_head; m; m = m->next) {
-        unsigned long usable =
-            (unsigned long)((char *)m->block_end - (char *)m - 16);
-        *total += usable;
-        if (!m->parent) {
-            *free_bytes += usable;
-            if (usable > *largest)
-                *largest = usable;
+        char *gap = (char *)m->block_end;
+        if (mem_gap_end(m) > gap + 16) {
+            unsigned long avail = mem_gap_end(m) - gap - 16;
+            *free_bytes += avail;
+            if (avail > *largest)
+                *largest = avail;
         }
     }
 }
 
+/* Give a process the largest contiguous free gap (the whole gap,
+ * like Human68k handing a child all remaining memory), provided
+ * it is at least `minimum` bytes including the MCB. */
 static struct mcb *mem_alloc_largest(unsigned long minimum, void *owner)
 {
     struct mcb *m, *best = NULL;
@@ -872,36 +898,27 @@ static struct mcb *mem_alloc_largest(unsigned long minimum, void *owner)
 
     mem_init();
     for (m = mem_head; m; m = m->next) {
+        char *gap = (char *)m->block_end;
         unsigned long size;
-        if ((char *)m->block_end <= (char *)m)
-            continue;    /* corrupted MCB: size would underflow */
-        size = (char *)m->block_end - (char *)m;
-        if (!m->parent && size >= minimum && size > largest) {
+        if (mem_gap_end(m) <= gap)
+            continue;
+        size = mem_gap_end(m) - gap;
+        if (size >= minimum && size > largest) {
             best = m;
             largest = size;
         }
     }
-    if (best)
-        best->parent = owner;
-    return best;
-}
-
-static void mem_coalesce(struct mcb *m)
-{
-    if (m->next && !m->next->parent &&
-        (char *)m->block_end == (char *)m->next) {
-        m->block_end = m->next->block_end;
-        m->next = m->next->next;
-        if (m->next)
-            m->next->prev = m;
-    }
-    if (m->prev && !m->prev->parent &&
-        (char *)m->prev->block_end == (char *)m) {
-        m->prev->block_end = m->block_end;
-        m->prev->next = m->next;
-        if (m->next)
-            m->next->prev = m->prev;
-    }
+    if (!best)
+        return NULL;
+    m = (struct mcb *)best->block_end;
+    m->prev = best;
+    m->parent = owner;
+    m->block_end = mem_gap_end(best);
+    m->next = best->next;
+    if (m->next)
+        m->next->prev = m;
+    best->next = m;
+    return m;
 }
 
 /* find MCB for a usable-area pointer, or NULL */
@@ -918,10 +935,9 @@ static struct mcb *mem_find(void *ptr)
 static int mem_free(void *ptr)
 {
     struct mcb *m = mem_find(ptr);
-    if (!m || !m->parent)
+    if (!m)
         return DOS_ERR_INVALID_FN;
-    m->parent = NULL;
-    mem_coalesce(m);
+    mem_unlink(m);
     return 0;
 }
 
@@ -929,51 +945,24 @@ static int mem_setblock(void *ptr, unsigned long size)
 {
     struct mcb *m = mem_find(ptr);
     unsigned long need = ((size + 15) & ~15UL) + 16;
-    unsigned long cur;
+    char *gap_end;
 
     if (!m)
         return DOS_ERR_INVALID_FN;
-    cur = (char *)m->block_end - (char *)m;
-    if (need <= cur) {
-        if (cur > need + 32) {
-            struct mcb *rest = (struct mcb *)((char *)m + need);
-            rest->prev = m;
-            rest->parent = NULL;
-            rest->block_end = m->block_end;
-            rest->next = m->next;
-            if (rest->next)
-                rest->next->prev = rest;
-            m->next = rest;
-            m->block_end = rest;
-            mem_coalesce(rest);
-        }
+    gap_end = mem_gap_end(m);
+    if ((char *)m + need <= gap_end) {
+        /* shrink (or grow into the free gap): only block_end
+         * moves, as in Human68k; no MCB is written into the
+         * freed tail, which the program may use as scratch. */
+        m->block_end = (char *)m + need;
         return 0;
-    }
-    /* grow into adjacent free block */
-    if (m->next && !m->next->parent &&
-        (char *)m->block_end == (char *)m->next &&
-        (char *)m->next->block_end - (char *)m >= (long)need) {
-        void *end = m->next->block_end;
-        struct mcb *next = m->next->next;
-        m->block_end = end;
-        m->next = next;
-        if (next)
-            next->prev = m;
-        /* shrink back to exact need, releasing the tail */
-        return mem_setblock(ptr, size);
     }
     /* Cannot grow to the requested size: Human68k grows the
      * block as far as possible and returns $81xxxxxx, where
      * xxxxxx is the maximum usable size (programs pass
      * $FFFFFF to claim all remaining RAM, then retry with
      * the returned size). */
-    if (m->next && !m->next->parent &&
-        (char *)m->block_end == (char *)m->next) {
-        m->block_end = m->next->block_end;
-        m->next = m->next->next;
-        if (m->next)
-            m->next->prev = m;
-    }
+    m->block_end = gap_end;
     return (int)(0x81000000UL |
                  ((char *)m->block_end - (char *)m - 16));
 }
@@ -984,10 +973,8 @@ static void mem_free_owner(void *owner)
     mem_init();
     for (m = mem_head; m; ) {
         struct mcb *next = m->next;
-        if (m->parent == owner) {
-            m->parent = NULL;
-            mem_coalesce(m);
-        }
+        if (m->parent == owner)
+            mem_unlink(m);
         m = next;
     }
 }
@@ -1449,16 +1436,18 @@ static int run_loaded(int slot)
         if (depth > 0)
             exec_stack[depth - 1].keeppr_child = 1;
         exec_stack[depth].keeppr_child = 0;
-        for (mm = mem_head; mm; mm = mm->next)
+        for (mm = mem_head; mm; ) {
+            struct mcb *next = mm->next;
             if (mm->parent == psp && mm != mcb) {
-                if ((char *)mm + 16 == psp->env) {
-                    mm->parent = NULL;    /* environment block */
-                    mem_coalesce(mm);
-                } else
+                if ((char *)mm + 16 == psp->env)
+                    mem_unlink(mm);    /* environment block */
+                else
                     /* Blocks the resident program allocated (e.g.
                      * a music driver's MML buffer) stay allocated. */
                     mm->parent = &shell_psp;
             }
+            mm = next;
+        }
         exec_stack[depth].keeppr = 0;
     } else {
         mem_free_owner(psp);
