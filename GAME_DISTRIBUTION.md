@@ -8,7 +8,8 @@ Human68kのクローンを目指すものではありません。既存の同人
 
 新規に開発するゲームでは、この文書にある「使える機能」の範囲で
 開発し、「避けてほしい機能」を使わないことで、Halfling68kを同梱した
-起動用ディスクイメージとしてそのまま配布できます。
+起動用ディスクイメージとしてそのまま配布できます。起動用ディスク
+イメージの作り方やシェルの使い方は `README.md` を参照してください。
 
 ## ライセンス
 
@@ -16,96 +17,146 @@ Halfling68k本体はMITライセンスです（`LICENSE`参照）。ゲームの
 ディスクイメージに `HALFLING.SYS`（OS本体）を同梱して配布・販売
 できます。著作権表示とライセンス文の同梱が必要です。
 
-ファイルシステムにはChaN氏のFatFs（R0.15）を使用しています。
-FatFsのライセンス表示は `LICENSE` に含まれています。
-
-## 配布用ディスクイメージの作り方
-
-1. ゲームのファイル（`.X`実行ファイル、データ、必要なら常駐
-   ドライバ等）を1つのディレクトリに集めます。
-2. 起動時に自動実行させたい場合は、そのディレクトリに
-   `AUTOEXEC.BAT` を置きます。例えば常駐ドライバを先に実行して
-   からゲームを起動する場合は次のように書きます。
-
-   ```
-   SYS\ZMSC.X
-   GAME.X
-   ```
-
-3. `mkxdf.py` で起動用XDFイメージを作成します。
-
-   ```
-   ./mkxdf.py ディレクトリ 出力.xdf --label ゲーム名
-   ```
-
-   OS本体 `HALFLING.SYS` とブートローダーは自動的に組み込まれます。
-   作成したXDFはエミュレータでも、2HDフロッピーディスクに書き込んで
-   実機でも起動できます。
-
-対象メディアはX68000標準の2HDフロッピーディスク（1024バイト/
-セクタ、FAT12）です。A:が起動ドライブ、B:がもう一方のフロッピー
-ドライブになります。ハードディスクや512バイト/セクタの媒体には
-対応していません。
-
 ## 使える機能
 
 ### DOSコール（Fライン例外 `$FFxx`）
 
-Human68k互換のDOSコールのうち、次を実装しています。引数・戻り値の
-形式はHuman68kと同じです。旧（v2）番号も受け付けます。
+引数・戻り値の形式はHuman68kと同じです。旧（v2）番号も受け付けます
+（下表の番号は新番号です）。
 
-- 文字入出力: `_GETCHAR` `_PUTCHAR` `_INPOUT` `_INKEY` `_GETC`
-  `_PRINT` `_KEYSNS` `_KFLUSH` `_GETS` `_CONSNS` `_CINSNS`
-  `_COUTSNS` `_PRNSNS` `_FGETC` `_FGETS` `_FPUTC` `_FPUTS`
-  `_CONCTRL`
-- ファイルI/O: `_OPEN` `_CREATE` `_NEWFILE` `_READ` `_WRITE`
-  `_CLOSE` `_SEEK` `_DELETE` `_RENAME` `_CHMOD` `_FILEDATE`
-  `_FILES` `_NFILES` `_ALLCLOSE` `_FFLUSH` `_GET_FCB_ADR`
-  `_IOCTRL`（一部）
-- ディレクトリ・ドライブ: `_MKDIR` `_RMDIR` `_CHDIR` `_CURDIR`
-  `_CHGDRV` `_CURDRV` `_DSKFRE` `_NAMECK` `_NAMESTS` `_ASSIGN`
-- メモリ: `_MALLOC` `_MFREE` `_SETBLOCK`（MCB形式。子プログラムには
-  最大の空きブロックが割り当てられます）
-- プロセス: `_EXEC`（モード0〜4、`.X`形式と `.R`形式）、`_EXIT`
-  `_EXIT2` `_WAIT` `_KEEPPR`（常駐）、`_GETPDB` `_SETPDB`
-- その他: `_SUPER` `_INTVCS` `_INTVCG` `_EXITVC` `_CTRLVC`
-  `_ERRVC` `_BUS_ERR` `_GETDATE` `_GETTIME` `_VERNUM`
-  （Human68k 3.02形式で返します）`_GETENV` `_BREAKCK`
+#### 文字入出力
+
+リダイレクトがないため、入出力の対象は常にコンソールです。
+ハンドル0（標準入力）への `_READ`/`_FGETC`/`_FGETS` はキーボード
+から読み、ハンドル1・2（標準出力・標準エラー出力）への
+`_WRITE`/`_FPUTC`/`_FPUTS` はコンソールへ出力します。
+ハンドル3（AUX）・4（PRN）は未対応です。
+
+| 番号 | 名前 | 内容 |
+| --- | --- | --- |
+| `$FF01` | `_GETCHAR` | 1文字入力（エコーあり） |
+| `$FF02` | `_PUTCHAR` | 1文字出力 |
+| `$FF06` | `_INPOUT` | 文字入出力 |
+| `$FF07` | `_INKEY` | 1文字入力（エコーなし） |
+| `$FF08` | `_GETC` | 1文字入力（エコーなし、Ctrl-C検査あり） |
+| `$FF09` | `_PRINT` | 文字列出力 |
+| `$FF0A` | `_GETS` | 1行入力 |
+| `$FF0B` | `_KEYSNS` | キー入力の有無 |
+| `$FF0C` | `_KFLUSH` | キーバッファのクリア |
+| `$FF10` | `_CONSNS` | コンソール入力の有無 |
+| `$FF11` | `_PRNSNS` | プリンタ出力可否 |
+| `$FF12` | `_CINSNS` | コンソール入力可否 |
+| `$FF13` | `_COUTSNS` | コンソール出力可否 |
+| `$FF1B` | `_FGETC` | ハンドルから1文字入力 |
+| `$FF1C` | `_FGETS` | ハンドルから1行入力 |
+| `$FF1D` | `_FPUTC` | ハンドルへ1文字出力 |
+| `$FF1E` | `_FPUTS` | ハンドルへ文字列出力 |
+| `$FF23` | `_CONCTRL` | コンソール制御 |
+
+#### ファイルI/O
+
+| 番号 | 名前 | 内容 |
+| --- | --- | --- |
+| `$FF3C` | `_CREATE` | ファイル作成 |
+| `$FF3D` | `_OPEN` | ファイルオープン |
+| `$FF3E` | `_CLOSE` | ファイルクローズ |
+| `$FF3F` | `_READ` | 読み込み（巨大な長さはEOFまで） |
+| `$FF40` | `_WRITE` | 書き込み |
+| `$FF41` | `_DELETE` | ファイル削除 |
+| `$FF42` | `_SEEK` | ファイルポインタ移動 |
+| `$FF43` | `_CHMOD` | 属性の取得／設定 |
+| `$FF44` | `_IOCTRL` | デバイス制御（一部） |
+| `$FF4E` | `_FILES` | ファイル検索 |
+| `$FF4F` | `_NFILES` | ファイル検索（続き） |
+| `$FF86` | `_RENAME` | 名前変更 |
+| `$FF87` | `_FILEDATE` | 日時の取得／設定 |
+| `$FF8B` | `_NEWFILE` | 新規ファイル作成 |
+| `$FF0D` | `_FFLUSH` | バッファのフラッシュ |
+| `$FF1F` | `_ALLCLOSE` | 全ハンドルのクローズ |
+| `$FFAC` | `_GET_FCB_ADR` | FCBアドレス取得 |
 
 ファイル名は8.3形式（Shift_JIS可）です。DOSコールに18+3形式の
 名前を渡した場合は先頭8+3文字で判定します。ファイルハンドルは
 標準デバイス（0〜4）に加えてファイル用に16個まで同時に開けます。
 
-常駐ドライバは、コマンドラインや `AUTOEXEC.BAT` から通常の
-プログラムとして実行して常駐させる方式（`_KEEPPR`）に対応して
-います。ZMUSICのようにNULデバイスヘッダを走査してデバイスチェーン
-に登録するドライバも動作します。
+#### ディレクトリ・ドライブ
+
+| 番号 | 名前 | 内容 |
+| --- | --- | --- |
+| `$FF0E` | `_CHGDRV` | ドライブ変更 |
+| `$FF19` | `_CURDRV` | 現在のドライブ取得 |
+| `$FF29` | `_NAMESTS` | パス名の解析 |
+| `$FF36` | `_DSKFRE` | 空き容量取得 |
+| `$FF37` | `_NAMECK` | パス名の展開 |
+| `$FF39` | `_MKDIR` | ディレクトリ作成 |
+| `$FF3A` | `_RMDIR` | ディレクトリ削除 |
+| `$FF3B` | `_CHDIR` | ディレクトリ変更 |
+| `$FF47` | `_CURDIR` | 現在のディレクトリ取得 |
+| `$FF8F` | `_ASSIGN` | 仮想ドライブ割り当て |
+
+#### メモリ・プロセス
+
+| 番号 | 名前 | 内容 |
+| --- | --- | --- |
+| `$FF00` | `_EXIT` | 終了 |
+| `$FF20` | `_SUPER` | スーパーバイザモード移行／復帰 |
+| `$FF25` | `_INTVCS` | ベクタ設定（割り込み／IOCS／DOSコール） |
+| `$FF31` | `_KEEPPR` | 常駐して終了 |
+| `$FF35` | `_INTVCG` | ベクタ取得 |
+| `$FF48` | `_MALLOC` | メモリ確保 |
+| `$FF49` | `_MFREE` | メモリ解放 |
+| `$FF4A` | `_SETBLOCK` | メモリブロックサイズ変更 |
+| `$FF4B` | `_EXEC` | プログラム実行（モード0〜4、`.X`/`.R`形式） |
+| `$FF4C` | `_EXIT2` | 終了コード付き終了 |
+| `$FF4D` | `_WAIT` | 子プロセスの終了コード取得 |
+| `$FF80` | `_SETPDB` | PSP設定 |
+| `$FF81` | `_GETPDB` | PSP取得 |
+| `$FFF0` | `_EXITVC` | 終了時ジャンプ先設定 |
+| `$FFF1` | `_CTRLVC` | Ctrl-C時ジャンプ先設定 |
+| `$FFF2` | `_ERRVC` | エラー時ジャンプ先設定 |
+| `$FFF7` | `_BUS_ERR` | バスエラー検査付きコピー |
+
+メモリはMCB形式で管理され、子プログラムには最大の空きブロックが
+割り当てられます。常駐ドライバは、コマンドラインや
+`AUTOEXEC.BAT` から通常のプログラムとして実行して常駐させる方式
+（`_KEEPPR`）に対応しています。NULデバイスヘッダを走査して
+デバイスチェーンに登録するドライバも動作します。
+
+#### その他
+
+| 番号 | 名前 | 内容 |
+| --- | --- | --- |
+| `$FF2A` | `_GETDATE` | 日付取得 |
+| `$FF2C` | `_GETTIME` | 時刻取得 |
+| `$FF30` | `_VERNUM` | バージョン取得（Human68k 3.02形式） |
+| `$FF33` | `_BREAKCK` | Ctrl-C検査の設定／取得 |
+| `$FF83` | `_GETENV` | 環境変数取得 |
 
 ### FEFUNC（Fライン例外 `$FExx`）
 
 FLOAT2.X相当の浮動小数点パッケージを内蔵しているので、FLOAT2.Xを
-同梱する必要はありません。次を実装しています。
+同梱する必要はありません。
 
-- 整数乗除算・剰余（`__LMUL` `__LDIV` `__LMOD` `__UMUL` `__UDIV`
-  `__UMOD` `__IMUL` `__IDIV`）
-- 乱数（`__RANDOMIZE` `__SRAND` `__RAND` `__RND` `__FRND`）
-- 文字列⇔整数変換（`__STOL` `__LTOS` `__STOH` `__HTOS` `__STOO`
-  `__OTOS` `__STOB` `__BTOS`）
-- 文字列⇔double変換（`__VAL` `__USING` `__STOD` `__DTOS`
-  `__ECVT` `__FCVT` `__GCVT`）
-- int/float/double相互変換、double/floatの比較・四則演算・剰余
-- abs/ceil/fix/floor/frac/sgn/sqr/pi（double/float両方）
-- 超越関数 sin/cos/tan/atan/log/exp/power/sinh/cosh/tanh/asin/
-  acos/log10/log2（double/float両方、級数展開による実装）
-- C言語用スタック形式（`$FEE0`〜`$FEFD`）
+| 番号 | 名前 | 内容 |
+| --- | --- | --- |
+| `$FE00`〜`$FE02` | `__LMUL` `__LDIV` `__LMOD` | long乗除算・剰余 |
+| `$FE04`〜`$FE06` | `__UMUL` `__UDIV` `__UMOD` | unsigned long乗除算・剰余 |
+| `$FE08`〜`$FE09` | `__IMUL` `__IDIV` | int乗除算 |
+| `$FE0C`〜`$FE0E` | `__RANDOMIZE` `__SRAND` `__RAND` | 乱数 |
+| `$FE10`〜`$FE17` | `__STOL` `__LTOS` `__STOH` `__HTOS` `__STOO` `__OTOS` `__STOB` `__BTOS` | 文字列⇔整数変換 |
+| `$FE1A`〜`$FE1F` | `__LTOD` `__DTOL` `__LTOF` `__FTOL` `__FTOD` `__DTOF` | int/float/double相互変換 |
+| `$FE20`〜`$FE26` | `__VAL` `__USING` `__STOD` `__DTOS` `__ECVT` `__FCVT` `__GCVT` | 文字列⇔double変換 |
+| `$FE28`〜`$FE2F` | double比較・四則演算・剰余 | |
+| `$FE30`〜`$FE35` | double abs/ceil/fix/floor/frac/sgn | |
+| `$FE36`〜`$FE48` | double超越関数 | sin/cos/tan/atan/log/exp/power/sinh/cosh/tanh/asin/acos/log10/log2 |
+| `$FE3C`〜`$FE3E`、`$FE4B`〜`$FE4D` | `__SQR` `__PI` `__NPI` 等 | 平方根、π、±1、/2 |
+| `$FE40` | `__RND` | double乱数（0以上1未満） |
+| `$FE58`〜`$FE65`、`$FE6C`〜`$FE6E`、`$FE7B`〜`$FE7D` | float比較・四則演算・剰余・abs/ceil/fix/floor/frac/sgn/sqr/pi等 | |
+| `$FE66`〜`$FE78` | float超越関数 | double版と同じ関数群 |
+| `$FE70` | `__FRND` | float乱数（0以上1未満） |
+| `$FEE0`〜`$FEFD` | C言語用スタック形式 | 整数・float・doubleの演算と比較 |
 
-### シェルとバッチ
-
-起動時に `A:\AUTOEXEC.BAT` があれば自動実行します。`.BAT`ファイル
-では `%0`〜`%9` の引数置換、`ECHO ON/OFF`、`REM`、`PAUSE`、行頭の
-`@`、4段までのネストに対応しています。シェルのコマンドは
-`DIR` `CD` `TYPE` `COPY` `DEL` `REN` `MKDIR` `RMDIR` `FREE`
-`MEMFREE` `CLS` `DATE` `VER` `HELP` などです。
+超越関数は級数展開による実装です。
 
 ## 避けてほしい機能（未対応）
 
@@ -121,7 +172,7 @@ Halfling68kでは動作しません。新規開発では使わないでくださ
   オープン
 - リダイレクト（`>NUL` など）
 - DPBチェーン／デバイスヘッダ連結を前提とする常駐プログラム
-  （LZDSYSのような圧縮ファイルシステム等）
+  （圧縮ファイルシステム等）
 - ハードディスク、512バイト/セクタ媒体、ロングファイルネーム
 - 上記以外の未実装DOSコール・FEFUNC（呼び出すとエラーが返り、
   画面に未実装の旨が表示されます）

@@ -331,6 +331,23 @@ unsigned long dos_super_sp;
  * jump targets).  Stored so programs can set and read them
  * back; Halfling does not jump to them. */
 static unsigned long pseudo_vectors[3];
+/* DOS-call hooks set via _INTVCS with INTNO $FF00-$FFFF;
+ * checked by the F-line entry stub in doscall.s.  0 = no hook. */
+unsigned long dos_hooks[256];
+
+/* Read/write a long at an absolute low address (vector table,
+ * IOCS dispatch table at $400).  The asm barrier keeps gcc from
+ * treating the address as a null-based array. */
+static unsigned long abs_read(unsigned long addr)
+{
+    __asm__ volatile ("" : "+r" (addr));
+    return *(volatile unsigned long *)addr;
+}
+static void abs_write(unsigned long addr, unsigned long val)
+{
+    __asm__ volatile ("" : "+r" (addr));
+    *(volatile unsigned long *)addr = val;
+}
 
 /* ---------- file handles ---------- */
 
@@ -1966,8 +1983,10 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
                      : : "a"(frame_end));
         dos_super_sp = ARG_L(0);
         return 0;
-    case 0x25: {    /* _INTVCS: set interrupt vector */
-        unsigned long *vec = (unsigned long *)0;
+    case 0x25: {    /* _INTVCS: set vector handler address.
+                     * INTNO $0000-$00FF: interrupt vector,
+                     * $0100-$01FF: IOCS call (ROM dispatch table
+                     * at $400), $FF00-$FFFF: DOS call. */
         unsigned long old;
         int v = (unsigned short)ARG_W(0);
         if (v >= 0xFFF0 && v <= 0xFFF2) {
@@ -1975,20 +1994,33 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
             pseudo_vectors[v - 0xFFF0] = (unsigned long)ARG_P(2);
             return (int)old;
         }
+        if (v >= 0x100 && v <= 0x1FF) {
+            old = abs_read(0x400 + (v - 0x100) * 4);
+            abs_write(0x400 + (v - 0x100) * 4, (unsigned long)ARG_P(2));
+            return (int)old;
+        }
+        if (v >= 0xFF00) {
+            old = dos_hooks[v - 0xFF00];
+            dos_hooks[v - 0xFF00] = (unsigned long)ARG_P(2);
+            return (int)old;
+        }
         if (v > 255)
             return DOS_ERR_INVALID_FN;
-        old = vec[v];
-        vec[v] = (unsigned long)ARG_P(2);
+        old = abs_read(v * 4);
+        abs_write(v * 4, (unsigned long)ARG_P(2));
         return (int)old;
     }
-    case 0x35: {    /* _INTVCG: get interrupt vector */
-        unsigned long *vec = (unsigned long *)0;
+    case 0x35: {    /* _INTVCG: get vector handler address */
         int v = (unsigned short)ARG_W(0);
         if (v >= 0xFFF0 && v <= 0xFFF2)
             return (int)pseudo_vectors[v - 0xFFF0];
+        if (v >= 0x100 && v <= 0x1FF)
+            return (int)abs_read(0x400 + (v - 0x100) * 4);
+        if (v >= 0xFF00)
+            return (int)dos_hooks[v - 0xFF00];
         if (v > 255)
             return DOS_ERR_INVALID_FN;
-        return (int)vec[v];
+        return (int)abs_read(v * 4);
     }
     case 0x48: {    /* _MALLOC: -1 = largest free block size */
         struct mcb *m;

@@ -26,6 +26,8 @@ dos_install:
     .data
 fline_prev:
     .long       0
+dos_hook_target:
+    .long       0
     .text
 
 bus_error_handler:
@@ -65,6 +67,18 @@ dos_handler:
     addi.l      #0x100, %d0
     bra         6f
 4:          andi.l      #0x00FF, %d0            | function number (clear all of D0)
+    | DOS-call hook set via _INTVCS ($FF00-$FFFF): jump to the
+    | hook handler with the exception frame still on the stack,
+    | as Human68k's dispatch table does.  It returns with RTE.
+    move.l      %d0, %d1
+    lsl.l       #2, %d1
+    lea         dos_hooks, %a0
+    move.l      (%a0,%d1.l), %d1
+    beq         6f
+    move.l      %d1, dos_hook_target
+    movem.l     %sp@+, %d0-%d7/%a0-%a6
+    movea.l     dos_hook_target, %a0
+    jmp         (%a0)
 6:
     | A1 = first word after the exception frame (supervisor args,
     | also the stack pointer returned by _SUPER).
