@@ -12,6 +12,7 @@
 #include "minilibc.h"
 
 void dos_mem_info(unsigned long *, unsigned long *, unsigned long *);
+void dos_table_init(void);
 
 #ifndef VERSION
 #define VERSION "0.1"
@@ -1043,6 +1044,7 @@ int main(void)
     static char line[160];
     int r;
 
+    dos_table_init();
     con_cursor_on();
     con_puts("\x1b[2J\x1b[1mHalfling68k for X680x0\x1b[m version " VERSION "\r\n"
          "Copyright 2026 Yuichi Nakamura (@yunkya2)\r\n"

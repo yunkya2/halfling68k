@@ -46,6 +46,25 @@ struct device_header nul_device = {
     nul_device_rts, nul_device_rts, { 'N', 'U', 'L', ' ', ' ', ' ', ' ', ' ' }
 };
 
+
+/* Human68k publishes a DOS-call dispatch table at $1800: entry
+ * xx is the address of the $FFxx routine, and some resident
+ * programs call through it directly instead of using the
+ * F-line opcode, or hook entries in it.  Point each entry at
+ * a trampoline that issues the opcode. */
+static unsigned short dos_trampolines[256][2];
+
+void dos_table_init(void)
+{
+    volatile unsigned long *table = (volatile unsigned long *)0x1800;
+    int i;
+    for (i = 0; i < 256; i++) {
+        dos_trampolines[i][0] = 0xFF00 + i;
+        dos_trampolines[i][1] = 0x4E75;    /* RTS */
+        table[i] = (unsigned long)dos_trampolines[i];
+    }
+}
+
 /* ---------- IOCS helpers ---------- */
 
 static int iocs0(int fn)
