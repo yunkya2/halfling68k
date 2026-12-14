@@ -1644,6 +1644,87 @@ static double fe_exp(double x)
     return sum;
 }
 
+/* String <-> double helpers for __VAL/__STOD/__DTOS/__ECVT/__FCVT/__GCVT/__USING */
+static const char *fe_parse_double(const char *p, double *out,
+                                   int *intflag, long *intval, int *err)
+{
+    int neg = 0, any = 0, isint = 1, exp10 = 0, eneg = 0;
+    double v = 0, scale = 1;
+    unsigned long iv = 0;
+    int iovf = 0;
+    *err = 0; *intflag = 0; *intval = 0;
+    if (*p == '+' || *p == '-') { neg = (*p == '-'); p++; }
+    for (; *p >= '0' && *p <= '9'; p++) {
+        any = 1;
+        v = v * 10 + (*p - '0');
+        if (iv > (0xFFFFFFFFUL - 9) / 10) iovf = 1;
+        iv = iv * 10 + (*p - '0');
+    }
+    if (*p == '.') {
+        isint = 0;
+        for (p++; *p >= '0' && *p <= '9'; p++) {
+            any = 1;
+            scale /= 10;
+            v += (*p - '0') * scale;
+        }
+    }
+    if (!any) { *err = 1; *out = 0; return p; }
+    if (*p == 'E' || *p == 'e' || *p == 'D' || *p == 'd') {
+        const char *q = p + 1;
+        int eany = 0;
+        if (*q == '+' || *q == '-') { eneg = (*q == '-'); q++; }
+        for (; *q >= '0' && *q <= '9'; q++) {
+            eany = 1;
+            if (exp10 < 10000) exp10 = exp10 * 10 + (*q - '0');
+        }
+        if (eany) { isint = 0; p = q; }
+    }
+    if (eneg) exp10 = -exp10;
+    while (exp10 > 0) { v *= 10; exp10--; }
+    while (exp10 < 0) { v /= 10; exp10++; }
+    if (neg) v = -v;
+    *out = v;
+    if (isint && !iovf &&
+        iv <= (neg ? 0x80000000UL : 0x7FFFFFFFUL)) {
+        *intflag = -1;
+        *intval = neg ? -(long)iv : (long)iv;
+    }
+    return p;
+}
+
+/* Format |v| as ndig significant digits (no sign, no point).
+   Returns decimal point position (digits before point), sign in *sign.
+   Digits written to buf (NUL terminated), trailing zeros kept. */
+static int fe_digits(double v, int ndig, char *buf, int *sign)
+{
+    int exp10 = 0, i;
+    *sign = 0;
+    if (v < 0) { *sign = 1; v = -v; }
+    if (v == 0) {
+        for (i = 0; i < ndig; i++) buf[i] = '0';
+        buf[ndig] = 0;
+        return 0;
+    }
+    while (v >= 10) { v /= 10; exp10++; }
+    while (v < 1) { v *= 10; exp10--; }
+    /* v in [1,10), point position = exp10+1 */
+    for (i = 0; i < ndig; i++) {
+        int d = (int)v;
+        if (d > 9) d = 9;
+        buf[i] = '0' + d;
+        v = (v - d) * 10;
+    }
+    buf[ndig] = 0;
+    /* round on next digit */
+    if ((int)v >= 5) {
+        i = ndig - 1;
+        while (i >= 0 && buf[i] == '9') { buf[i] = '0'; i--; }
+        if (i < 0) { buf[0] = '1'; exp10++; }
+        else buf[i]++;
+    }
+    return exp10 + 1;
+}
+
 static int fefunc(int fn, unsigned long *regs, unsigned short *frame,
                   const void *args)
 {
@@ -1783,6 +1864,229 @@ static int fefunc(int fn, unsigned long *regs, unsigned short *frame,
         du.u = ((unsigned long long)regs[0] << 32) | regs[1];
         fu.f = (float)du.d;
         regs[0] = fu.u;
+        break;
+    }
+    case 0x20: case 0x22: {    /* __VAL / __STOD */
+        const char *p = (const char *)regs[8];
+        int intflag, err, base = 0;
+        long intval;
+        double v;
+        if (fn == 0x20 && p[0] == '&' &&
+            (p[1] == 'H' || p[1] == 'h' || p[1] == 'O' || p[1] == 'o' ||
+             p[1] == 'B' || p[1] == 'b')) {
+            base = (p[1] | 0x20) == 'h' ? 16 : (p[1] | 0x20) == 'o' ? 8 : 2;
+            p += 2;
+            {
+                unsigned long uv = 0;
+                int any = 0;
+                for (;; p++) {
+                    int c = *p, digit;
+                    if (c >= '0' && c <= '9') digit = c - '0';
+                    else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+                    else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+                    else break;
+                    if (digit >= base) break;
+                    any = 1;
+                    uv = uv * base + digit;
+                }
+                if (!any) { ccr = CCR_N | CCR_C; break; }
+                v = (double)uv;
+                regs[2] = 0;
+                regs[3] = 0;
+            }
+        } else {
+            p = fe_parse_double(p, &v, &intflag, &intval, &err);
+            if (err) { ccr = CCR_N | CCR_C; break; }
+            regs[2] = (unsigned long)(long)(short)intflag;
+            regs[3] = (unsigned long)intval;
+        }
+        du.d = v;
+        regs[0] = (unsigned long)(du.u >> 32);
+        regs[1] = (unsigned long)du.u;
+        regs[8] = (unsigned long)p;
+        break;
+    }
+    case 0x23: {    /* __DTOS */
+        char *p = (char *)regs[8];
+        char dig[20];
+        int sign, point, i, ndig = 15;
+        du.u = ((unsigned long long)regs[0] << 32) | regs[1];
+        point = fe_digits(du.d, ndig, dig, &sign);
+        while (ndig > 1 && dig[ndig - 1] == '0') dig[--ndig] = 0;
+        if (sign) *p++ = '-';
+        if (point <= 0) {
+            *p++ = '0'; *p++ = '.';
+            for (i = 0; i < -point; i++) *p++ = '0';
+            for (i = 0; i < ndig; i++) *p++ = dig[i];
+        } else if (point >= ndig) {
+            for (i = 0; i < ndig; i++) *p++ = dig[i];
+            for (i = ndig; i < point; i++) *p++ = '0';
+        } else {
+            for (i = 0; i < point; i++) *p++ = dig[i];
+            *p++ = '.';
+            for (i = point; i < ndig; i++) *p++ = dig[i];
+        }
+        *p = 0;
+        regs[8] = (unsigned long)p;
+        break;
+    }
+    case 0x24: case 0x26: {    /* __ECVT / __GCVT */
+        char *p = (char *)regs[8];
+        char dig[40];
+        int sign, point, ndig = regs[2] & 0xFF;
+        if (ndig < 1) ndig = 1;
+        if (ndig > 30) ndig = 30;
+        du.u = ((unsigned long long)regs[0] << 32) | regs[1];
+        point = fe_digits(du.d, ndig, dig, &sign);
+        if (fn == 0x26) {
+            /* __GCVT: fixed or exponential with sign */
+            char *q = p;
+            int i;
+            while (ndig > 1 && dig[ndig - 1] == '0') dig[--ndig] = 0;
+            if (sign) *q++ = '-';
+            if (point < -3 || point > ndig + 1) {
+                *q++ = dig[0];
+                if (ndig > 1) {
+                    *q++ = '.';
+                    for (i = 1; i < ndig; i++) *q++ = dig[i];
+                }
+                *q++ = 'E';
+                {
+                    int e = point - 1;
+                    if (e < 0) { *q++ = '-'; e = -e; }
+                    else *q++ = '+';
+                    if (e >= 100) *q++ = '0' + e / 100;
+                    *q++ = '0' + (e / 10) % 10;
+                    *q++ = '0' + e % 10;
+                }
+            } else if (point <= 0) {
+                *q++ = '0'; *q++ = '.';
+                for (i = 0; i < -point; i++) *q++ = '0';
+                for (i = 0; i < ndig; i++) *q++ = dig[i];
+            } else if (point >= ndig) {
+                for (i = 0; i < ndig; i++) *q++ = dig[i];
+                for (i = ndig; i < point; i++) *q++ = '0';
+            } else {
+                for (i = 0; i < point; i++) *q++ = dig[i];
+                *q++ = '.';
+                for (i = point; i < ndig; i++) *q++ = dig[i];
+            }
+            *q = 0;
+            regs[8] = (unsigned long)q;
+        } else {
+            int i;
+            for (i = 0; i < ndig; i++) p[i] = dig[i];
+            p[ndig] = 0;
+        }
+        regs[0] = (unsigned long)(long)point;
+        regs[1] = sign;
+        break;
+    }
+    case 0x25: {    /* __FCVT */
+        char *p = (char *)regs[8];
+        char dig[64];
+        int sign, point, frac = regs[2] & 0xFF, ndig, i, n = 0;
+        du.u = ((unsigned long long)regs[0] << 32) | regs[1];
+        /* enough digits to cover integer part + frac */
+        {
+            double av = du.d < 0 ? -du.d : du.d;
+            int ip = 0;
+            while (av >= 10) { av /= 10; ip++; }
+            ndig = ip + 1 + frac;
+            if (ndig < 1) ndig = 1;
+            if (ndig > 40) ndig = 40;
+        }
+        point = fe_digits(du.d, ndig, dig, &sign);
+        if (point <= 0) {
+            /* skip leading zeros of fraction */
+            int skip = -point;
+            for (i = 0; i < ndig && i + skip < frac; i++)
+                p[n++] = dig[i];
+        } else {
+            for (i = 0; i < ndig && i < point + frac; i++)
+                p[n++] = dig[i];
+            while (n < point + frac) p[n++] = '0';
+        }
+        p[n] = 0;
+        regs[0] = (unsigned long)(long)point;
+        regs[1] = sign;
+        break;
+    }
+    case 0x21: {    /* __USING */
+        char *p = (char *)regs[8];
+        char dig[64], body[96];
+        int sign, point, intdig = (int)regs[2], fracdig = (int)(regs[3] & 0xFF);
+        unsigned long attr = regs[4];
+        int ndig, i, n = 0, intlen;
+        du.u = ((unsigned long long)regs[0] << 32) | regs[1];
+        ndig = intdig + fracdig + 2;
+        if (ndig < 4) ndig = 4;
+        if (ndig > 40) ndig = 40;
+        point = fe_digits(du.d, ndig, dig, &sign);
+        if (attr & 0x08) {
+            /* exponential form */
+            body[n++] = dig[0];
+            if (fracdig > 0) {
+                body[n++] = '.';
+                for (i = 1; i <= fracdig && i < ndig; i++) body[n++] = dig[i];
+                while (i <= fracdig) { body[n++] = '0'; i++; }
+            }
+            body[n++] = 'E';
+            {
+                int e = point - 1;
+                if (e < 0) { body[n++] = '-'; e = -e; }
+                else body[n++] = '+';
+                body[n++] = '0' + (e / 10) % 10;
+                body[n++] = '0' + e % 10;
+            }
+            intlen = n;
+        } else {
+            /* integer part */
+            char ip[64];
+            int ipn = 0;
+            if (point <= 0) ip[ipn++] = '0';
+            else {
+                for (i = 0; i < point && i < ndig; i++) ip[ipn++] = dig[i];
+                while (i < point) { ip[ipn++] = '0'; i++; }
+            }
+            /* pad to intdig */
+            {
+                int want = intdig;
+                if (attr & 0x02) want--;    /* room for backslash */
+                if ((attr & 0x10) || sign) want--;
+                while (ipn < want) {
+                    /* shift right */
+                    int j;
+                    for (j = ipn; j > 0; j--) ip[j] = ip[j - 1];
+                    ip[0] = (attr & 0x01) ? '*' : ' ';
+                    ipn++;
+                }
+            }
+            if (attr & 0x02) body[n++] = '\\';
+            if (sign) body[n++] = '-';
+            else if (attr & 0x10) body[n++] = '+';
+            for (i = 0; i < ipn; i++) {
+                if ((attr & 0x04) && i > 0 && ip[i] != ' ' && ip[i] != '*' &&
+                    (ipn - i) % 3 == 0)
+                    body[n++] = ',';
+                body[n++] = ip[i];
+            }
+            if (fracdig > 0 || (regs[3] & 0x80000000UL) == 0) {
+                if (fracdig > 0) {
+                    body[n++] = '.';
+                    for (i = 0; i < fracdig; i++) {
+                        int idx = point + i;
+                        body[n++] = (idx >= 0 && idx < ndig) ? dig[idx] : '0';
+                    }
+                }
+            }
+            intlen = n;
+        }
+        if (attr & 0x20) body[n++] = sign ? '-' : '+';
+        else if (attr & 0x40) body[n++] = sign ? '-' : ' ';
+        body[n] = 0;
+        (void)intlen;
+        for (i = 0; i <= n; i++) p[i] = body[i];
         break;
     }
     case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C:
@@ -2338,12 +2642,20 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
             }
             return n;
         }
-        if (ARG_L(6) < 0)
-            return DOS_ERR_INVALID_FN;
         idx = handle_idx(ARG_W(0));
         if (idx < 0)
             return DOS_ERR_BAD_HANDLE;
-        r = f_read(&handles[idx].fil, ARG_P(2), (UINT)ARG_L(6), &br);
+        /* Programs may pass a huge length (even $FFFFFFFF) to
+         * read to end of file; Human68k treats it as unsigned
+         * and stops at EOF.  Clamp to the remaining size. */
+        {
+            FSIZE_t left = f_size(&handles[idx].fil) -
+                           f_tell(&handles[idx].fil);
+            unsigned long want = (unsigned long)ARG_L(6);
+            if (want > left)
+                want = (unsigned long)left;
+            r = f_read(&handles[idx].fil, ARG_P(2), (UINT)want, &br);
+        }
         if (r != FR_OK)
             return dos_err(r);
         return (int)br;
@@ -2735,21 +3047,51 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         return (int)fcb;
     }
     case 0x8F: {  /* _ASSIGN: virtual drive assignment */
-        /* Halfling has no virtual drives; report success so
-         * libraries that clear an assignment before loading
-         * do not treat it as a fatal error.  For _GETASSIGN
-         * (mode 0) the path is its own assignment. */
-        if (ARG_W(0) == 0) {
-            /* _GETASSIGN: a real drive reports type 0x40 and
-             * its root directory as the assignment. */
-            if (ARG_P(2) && ARG_P(6)) {
-                char *dst = ARG_P(6);
-                dst[0] = ((const char *)ARG_P(2))[0];
+        /* Only A: and B: are real drives.  Other letters do
+         * not exist (0) unless a resident program such as
+         * LZDSYS has assigned them (0x50); such programs hook
+         * the DOS calls for their drive themselves, so we
+         * only need to remember the assignment here. */
+        static char assign_path[26][64];
+        static unsigned char assign_mode[26];
+        const char *src = ARG_P(2);
+        int drv = -1;
+        if (src && src[0] && src[1] == ':')
+            drv = (src[0] | 0x20) - 'a';
+        if (drv < 0 || drv >= 26)
+            return DOS_ERR_INVALID_FN;
+        if (ARG_W(0) == 0) {        /* _GETASSIGN */
+            char *dst = ARG_P(6);
+            if (assign_mode[drv]) {
+                if (dst)
+                    strcpy(dst, assign_path[drv]);
+                return assign_mode[drv];
+            }
+            if (drv >= 2)
+                return 0;           /* drive does not exist */
+            if (dst) {
+                dst[0] = 'A' + drv;
                 dst[1] = ':';
                 dst[2] = '\\';
                 dst[3] = 0;
             }
-            return 0x40;
+            return 0x40;            /* real drive */
+        }
+        if (ARG_W(0) == 1) {        /* _MAKEASSIGN */
+            const char *path = ARG_P(6);
+            int mode = ARG_W(10);
+            if (!path || (mode != 0x50 && mode != 0x60))
+                return DOS_ERR_INVALID_FN;
+            strncpy(assign_path[drv], path,
+                    sizeof assign_path[drv] - 1);
+            assign_path[drv][sizeof assign_path[drv] - 1] = 0;
+            assign_mode[drv] = (unsigned char)mode;
+            return 0;
+        }
+        if (ARG_W(0) == 4) {        /* _RASSIGN */
+            assign_mode[drv] = 0;
+            assign_path[drv][0] = 0;
+            return 0;
         }
         return DOS_ERR_INVALID_FN;
     }
