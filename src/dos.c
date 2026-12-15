@@ -1948,12 +1948,12 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
             return err;
         return dos_err(f_rename(norm_path(ARG_P(0)), norm_path(ARG_P(4))));
     case 0x57:    /* _FILEDATE (v2 numbering) */
-    case 0x87: {    /* _FILEDATE: datetime -1 = get */
+    case 0x87: {    /* _FILEDATE: datetime 0 = get, else set */
         FILINFO fno;
         idx = handle_idx(ARG_W(0));
         if (idx < 0)
             return DOS_ERR_BAD_HANDLE;
-        if (ARG_L(2) < 0) {
+        if (ARG_L(2) == 0) {
             r = f_stat(handles[idx].name, &fno);
             if (r != FR_OK)
                 return dos_err(r);

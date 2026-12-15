@@ -48,16 +48,24 @@ static DRESULT rw_sectors(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count,
 
     if (pdrv >= 2)
         return RES_PARERR;
-    for (i = 0; i < count; i++) {
+    /* Read/write a whole track remainder in one IOCS call:
+     * one call per sector can miss the next sector header on
+     * real hardware and cost a full revolution each time. */
+    for (i = 0; i < count; ) {
         LBA_t lba = sector + i;
         int cyl = (int)(lba >> 4);
         int head = (int)((lba >> 3) & 1);
         int sec = (int)(lba & 7) + 1;
-        int pos = (3 << 24) | (cyl << 16) | (head << 8) | sec;
-        int ret = iocs_disk(write ? 0x45 : 0x46, pda_mode, pos,
-                    SECTOR_SIZE, buff + i * SECTOR_SIZE);
+        UINT chunk = 8 - (UINT)(lba & 7);
+        int pos, ret;
+        if (chunk > count - i)
+            chunk = count - i;
+        pos = (3 << 24) | (cyl << 16) | (head << 8) | sec;
+        ret = iocs_disk(write ? 0x45 : 0x46, pda_mode, pos,
+                (int)chunk * SECTOR_SIZE, buff + i * SECTOR_SIZE);
         if (ret & 0xC0000000)
             return RES_ERROR;
+        i += chunk;
     }
     return RES_OK;
 }
