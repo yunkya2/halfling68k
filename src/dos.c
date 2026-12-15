@@ -1860,6 +1860,10 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         idx = handle_idx(ARG_W(0));
         if (idx < 0)
             return DOS_ERR_BAD_HANDLE;
+        if (ARG_L(6) == 0) {    /* Human68k: 0-byte write truncates */
+            r = f_truncate(&handles[idx].fil);
+            return r == FR_OK ? 0 : dos_err(r);
+        }
         r = f_write(&handles[idx].fil, ARG_P(2), (UINT)ARG_L(6), &bw);
         if (r != FR_OK)
             return dos_err(r);
