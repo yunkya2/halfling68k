@@ -212,14 +212,64 @@ static int fe_digits(double v, int ndig, char *buf, int *sign)
     return exp10 + 1;
 }
 
+
+
 int fefunc_dispatch(int fn, unsigned long *regs, unsigned short *frame,
                   const void *args)
 {
     long x = (long)regs[0], y = (long)regs[1];
     unsigned long ux = regs[0], uy = regs[1];
     int ccr = 0;
+    int isfloat = 0;
     union { double d; unsigned long long u; } du;
     double xd, yd, zd;
+
+    /* C-stack forms ($FEE0-$FEFD): translate to the register
+     * form and dispatch again. */
+    if (fn >= 0xE0) {
+        static const unsigned char cmap[] = {
+            0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x1A, 0x1B,
+            0x1C, 0x1D, 0x1E, 0x1F, 0x29, 0x2B, 0x2C, 0x2D,
+            0x2E, 0x2F, 0x59, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F,
+            0x28, 0x58, 0x4B, 0x7B, 0x4C, 0x7C
+        };
+        unsigned long *sp = (unsigned long *)args;
+        unsigned long r[4];
+        int i, ret;
+        if (fn > 0xFD) {
+            con_printf("[fefunc %02x unimplemented]\r\n", fn);
+            frame[0] = (frame[0] & 0xFF00) | CCR_C;
+            return -1;
+        }
+        for (i = 0; i < 4; i++) r[i] = sp[i];
+        ret = fefunc_dispatch(cmap[fn - 0xE0], r, frame, args);
+        sp[0] = r[0];
+        if (fn == 0xE6 || fn == 0xEA || (fn >= 0xED && fn <= 0xF1) ||
+            fn == 0xFA || fn == 0xFC)
+            sp[1] = r[1];
+        regs[0] = r[0];
+        regs[1] = r[1];
+        return ret;
+    }
+
+    /* Float arithmetic/transcendental forms are the double
+     * forms + $30: convert operands to double, run the double
+     * case, and convert the result back below. */
+    if ((fn >= 0x58 && fn <= 0x6F) ||
+        (fn >= 0x71 && fn <= 0x73) || (fn >= 0x75 && fn <= 0x78) ||
+        (fn >= 0x7B && fn <= 0x7D)) {
+        union { float f; unsigned long u; } fu;
+        fu.u = regs[1];
+        du.d = fu.f;
+        regs[2] = (unsigned long)(du.u >> 32);
+        regs[3] = (unsigned long)du.u;
+        fu.u = regs[0];
+        du.d = fu.f;
+        regs[0] = (unsigned long)(du.u >> 32);
+        regs[1] = (unsigned long)du.u;
+        fn -= 0x30;
+        isfloat = 1;
+    }
 
     switch (fn) {
     case 0x00: {    /* __LMUL */
@@ -637,45 +687,6 @@ int fefunc_dispatch(int fn, unsigned long *regs, unsigned short *frame,
         regs[1] = (unsigned long)du.u;
         break;
     }
-    case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C:
-    case 0x5D: case 0x5E: case 0x5F: case 0x60: case 0x61:
-    case 0x62: case 0x63: case 0x64: case 0x65: case 0x6C:
-    case 0x6D: case 0x6E: case 0x7B: case 0x7C: case 0x7D: {
-        /* float tst/cmp/neg/add/sub/mul/div/mod/abs/ceil/fix/
-         * floor/frac/sgn/sqr/pi/npi/addone/subone/divtwo */
-        union { float f; unsigned long u; } fu;
-        float xf, yf, zf;
-        fu.u = regs[0]; xf = fu.f;
-        fu.u = regs[1]; yf = fu.f;
-        if (fn == 0x58) { ccr = xf < 0 ? CCR_N : xf == 0 ? CCR_Z : 0; break; }
-        if (fn == 0x59) { ccr = xf < yf ? CCR_N | CCR_C : xf == yf ? CCR_Z : 0; break; }
-        if (fn == 0x5A) zf = -xf;
-        else if (fn == 0x5B) zf = xf + yf;
-        else if (fn == 0x5C) zf = xf - yf;
-        else if (fn == 0x5D) zf = xf * yf;
-        else if (fn == 0x5E) zf = xf / yf;
-        else if (fn == 0x5F) zf = xf - (long)(xf / yf) * yf;
-        else if (fn == 0x60) zf = xf < 0 ? -xf : xf;
-        else if (fn == 0x61) { long t = (long)xf; zf = xf > t ? t + 1 : t; }
-        else if (fn == 0x62) zf = (long)xf;
-        else if (fn == 0x63) { long t = (long)xf; zf = xf < t ? t - 1 : t; }
-        else if (fn == 0x64) zf = xf - (long)xf;
-        else if (fn == 0x65) zf = xf > 0 ? 1 : xf < 0 ? -1 : 0;
-        else if (fn == 0x6C) {
-            zf = xf <= 0 ? 0 : xf;
-            if (zf > 0) { int i; float g = zf > 1 ? zf : 1;
-                for (i = 0; i < 40; i++) g = (g + zf / g) / 2;
-                zf = g; }
-        }
-        else if (fn == 0x6D) zf = 3.14159265358979323846f;
-        else if (fn == 0x6E) zf = xf * 3.14159265358979323846f;
-        else if (fn == 0x7B) zf = xf + 1;
-        else if (fn == 0x7C) zf = xf - 1;
-        else zf = xf / 2;
-        fu.f = zf;
-        regs[0] = fu.u;
-        break;
-    }
     case 0x70: {    /* __FRND (float 0<=x<1) */
         union { float f; unsigned long u; } fu;
         if (rnd_ptr < 0) rnd_init(111);
@@ -720,137 +731,17 @@ int fefunc_dispatch(int fn, unsigned long *regs, unsigned short *frame,
         regs[1] = (unsigned long)du.u;
         break;
     }
-    case 0x66: case 0x67: case 0x68: case 0x69: case 0x6A:
-    case 0x6B: case 0x6F: case 0x71: case 0x72: case 0x73:
-    case 0x75: case 0x76: case 0x77: case 0x78: {
-        /* float versions of the above */
-        union { float f; unsigned long u; } fu;
-        double xf, yf;
-        fu.u = regs[0]; xf = fu.f;
-        fu.u = regs[1]; yf = fu.f;
-        if (fn == 0x66) zd = fe_sin(xf);
-        else if (fn == 0x67) zd = fe_cos(xf);
-        else if (fn == 0x68) zd = fe_sin(xf) / fe_cos(xf);
-        else if (fn == 0x69) zd = fe_atan(xf);
-        else if (fn == 0x6A) zd = fe_log(xf);
-        else if (fn == 0x6B) zd = fe_exp(xf);
-        else if (fn == 0x6F) zd = xf <= 0 ? 0 : fe_exp(yf * fe_log(xf));
-        else if (fn == 0x71) zd = (fe_exp(xf) - fe_exp(-xf)) / 2;
-        else if (fn == 0x72) zd = (fe_exp(xf) + fe_exp(-xf)) / 2;
-        else if (fn == 0x73) { double a = fe_exp(xf), b = fe_exp(-xf); zd = (a - b) / (a + b); }
-        else if (fn == 0x75) zd = fe_atan(xf / (xf >= 1 || xf <= -1 ? 1e-30 :
-            ({ double g = 1 - xf * xf; int i; double r = 1;
-               for (i = 0; i < 60; i++) r = (r + g / r) / 2;
-               r; })));
-        else if (fn == 0x76) zd = 3.14159265358979323846 / 2 -
-            fe_atan(xf / (xf >= 1 || xf <= -1 ? 1e-30 :
-            ({ double g = 1 - xf * xf; int i; double r = 1;
-               for (i = 0; i < 60; i++) r = (r + g / r) / 2;
-               r; })));
-        else if (fn == 0x77) zd = fe_log(xf) / 2.30258509299404568402;
-        else zd = fe_log(xf) / 0.69314718055994530942;
-        fu.f = (float)zd;
-        regs[0] = fu.u;
-        break;
-    }
-    case 0xE0: case 0xE1: case 0xE2: case 0xE3: case 0xE4:
-    case 0xE5: case 0xE6: case 0xE7: case 0xE8: case 0xE9:
-    case 0xEA: case 0xEB: case 0xEC: case 0xED: case 0xEE:
-    case 0xEF: case 0xF0: case 0xF1: case 0xF2: case 0xF3:
-    case 0xF4: case 0xF5: case 0xF6: case 0xF7: case 0xF8:
-    case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: {
-        /* C-stack forms: operands at (sp), (4,sp), ... */
-        unsigned long *sp = (unsigned long *)args;
-        union { float f; unsigned long u; } fu;
-        if (fn <= 0xE5) {
-            long a = (long)sp[0], b = (long)sp[1];
-            unsigned long ua = sp[0], ub = sp[1];
-            if (fn == 0xE0) sp[0] = (unsigned long)(a * b);
-            else if (fn == 0xE1) sp[0] = b ? (unsigned long)(a / b) : 0;
-            else if (fn == 0xE2) sp[0] = b ? (unsigned long)(a % b) : 0;
-            else if (fn == 0xE3) sp[0] = ua * ub;
-            else if (fn == 0xE4) sp[0] = ub ? ua / ub : 0;
-            else sp[0] = ub ? ua % ub : 0;
-            regs[0] = sp[0];
-        } else if (fn == 0xE6) {
-            du.d = (double)(long)sp[0];
-            sp[0] = (unsigned long)(du.u >> 32);
-            sp[1] = (unsigned long)du.u;
-            regs[0] = sp[0]; regs[1] = sp[1];
-        } else if (fn == 0xE7) {
-            du.u = ((unsigned long long)sp[0] << 32) | sp[1];
-            sp[0] = (unsigned long)(long)du.d;
-            regs[0] = sp[0];
-        } else if (fn == 0xE8) {
-            fu.f = (float)(long)sp[0];
-            sp[0] = fu.u; regs[0] = sp[0];
-        } else if (fn == 0xE9) {
-            fu.u = sp[0];
-            sp[0] = (unsigned long)(long)fu.f;
-            regs[0] = sp[0];
-        } else if (fn == 0xEA) {
-            fu.u = sp[0];
-            du.d = (double)fu.f;
-            sp[0] = (unsigned long)(du.u >> 32);
-            sp[1] = (unsigned long)du.u;
-            regs[0] = sp[0]; regs[1] = sp[1];
-        } else if (fn == 0xEB) {
-            du.u = ((unsigned long long)sp[0] << 32) | sp[1];
-            fu.f = (float)du.d;
-            sp[0] = fu.u; regs[0] = sp[0];
-        } else if (fn >= 0xEC && fn <= 0xF1) {
-            du.u = ((unsigned long long)sp[0] << 32) | sp[1];
-            xd = du.d;
-            du.u = ((unsigned long long)sp[2] << 32) | sp[3];
-            yd = du.d;
-            if (fn == 0xEC) {
-                ccr = xd < yd ? CCR_N | CCR_C : xd == yd ? CCR_Z : 0;
-                break;
-            }
-            zd = fn == 0xED ? xd + yd : fn == 0xEE ? xd - yd :
-                 fn == 0xEF ? xd * yd : fn == 0xF0 ? xd / yd :
-                 xd - (long)(xd / yd) * yd;
-            du.d = zd;
-            sp[0] = (unsigned long)(du.u >> 32);
-            sp[1] = (unsigned long)du.u;
-            regs[0] = sp[0]; regs[1] = sp[1];
-        } else if (fn >= 0xF2 && fn <= 0xF7) {
-            float xf, yf, zf;
-            fu.u = sp[0]; xf = fu.f;
-            fu.u = sp[1]; yf = fu.f;
-            if (fn == 0xF2) {
-                ccr = xf < yf ? CCR_N | CCR_C : xf == yf ? CCR_Z : 0;
-                break;
-            }
-            zf = fn == 0xF3 ? xf + yf : fn == 0xF4 ? xf - yf :
-                 fn == 0xF5 ? xf * yf : fn == 0xF6 ? xf / yf :
-                 xf - (long)(xf / yf) * yf;
-            fu.f = zf;
-            sp[0] = fu.u; regs[0] = sp[0];
-        } else if (fn == 0xF8) {
-            du.u = ((unsigned long long)sp[0] << 32) | sp[1];
-            ccr = du.d < 0 ? CCR_N : du.d == 0 ? CCR_Z : 0;
-        } else if (fn == 0xF9) {
-            fu.u = sp[0];
-            ccr = fu.f < 0 ? CCR_N : fu.f == 0 ? CCR_Z : 0;
-        } else if (fn == 0xFA || fn == 0xFC) {
-            du.u = ((unsigned long long)sp[0] << 32) | sp[1];
-            du.d += fn == 0xFA ? 1 : -1;
-            sp[0] = (unsigned long)(du.u >> 32);
-            sp[1] = (unsigned long)du.u;
-            regs[0] = sp[0]; regs[1] = sp[1];
-        } else {
-            fu.u = sp[0];
-            fu.f += fn == 0xFB ? 1 : -1;
-            sp[0] = fu.u; regs[0] = sp[0];
-        }
-        break;
-    }
     default:
         con_printf("[fefunc %02x unimplemented]\r\n", fn);
         regs[0] = (unsigned long)-1;
         ccr = CCR_C;
         break;
+    }
+    if (isfloat && fn != 0x28 && fn != 0x29) {
+        union { float f; unsigned long u; } fu;
+        du.u = ((unsigned long long)regs[0] << 32) | regs[1];
+        fu.f = (float)du.d;
+        regs[0] = fu.u;
     }
     frame[0] = (frame[0] & 0xFF00) | ccr;
     return (int)regs[0];
