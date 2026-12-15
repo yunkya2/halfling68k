@@ -16,6 +16,30 @@
     .globl      dos_handler
     .globl      exec_enter
     .globl      exec_exit
+    .globl      super_jsr_call
+
+| int super_jsr_call(void *addr, unsigned long *regs):
+| call addr in supervisor mode with the caller's registers
+| (d0-d7/a0-a6 in regs[]), store the resulting registers back
+| and return d0.  Used for DOS _SUPER_JSR ($FFF6).
+super_jsr_call:
+    movea.l     4(%sp), %a0                     | addr
+    movea.l     8(%sp), %a1                     | regs
+    movem.l     %d2-%d7/%a2-%a6, %sp@-          | save C callee-saved
+    move.l      %a1, %sp@-                      | regs, below return addr
+    lea         1f(%pc), %a2                    | continuation
+    move.l      %a2, %sp@-
+    move.l      %a0, %sp@-                      | jump target for rts
+    movem.l     (%a1), %d0-%d7/%a0-%a6          | caller's registers
+    rts                                         | enter subroutine
+1:  move.l      %a0, %sp@-                      | save a0 result
+    movea.l     4(%sp), %a0                     | regs
+    movem.l     %d0-%d7, (%a0)
+    movem.l     %a1-%a6, 36(%a0)
+    move.l      %sp@+, 32(%a0)                  | a0 result
+    lea         4(%sp), %sp                     | drop regs
+    movem.l     %sp@+, %d2-%d7/%a2-%a6
+    rts
 
 dos_install:
     move.l      #bus_error_handler, 0x08.w

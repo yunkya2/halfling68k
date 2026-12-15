@@ -1634,6 +1634,10 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         }
         for (;;)
             ;
+    case 0xF6: {    /* _SUPER_JSR: call subroutine in supervisor mode */
+        extern int super_jsr_call(void *addr, unsigned long *regs);
+        return super_jsr_call(ARG_P(0), regs);
+    }
     case 0xF7:    /* _BUS_ERR: copy, 2 if bus error */
         return bus_err_copy(ARG_P(4), ARG_P(0), ARG_W(8));
     case 0x0D:    /* _FFLUSH */
