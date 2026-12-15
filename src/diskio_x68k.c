@@ -70,6 +70,58 @@ static DRESULT rw_sectors(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count,
     return RES_OK;
 }
 
+
+/* Sector read cache: FatFs re-reads FAT and directory sectors
+ * on every file open through its 1-sector window, which costs
+ * a floppy revolution each time on real hardware.  Cache the
+ * most recently used sectors (16 x 1KB).  Writes go through
+ * immediately and update any cached copy; the cache for a
+ * drive is dropped when a disk swap is detected. */
+#define CACHE_ENTRIES 16
+static struct {
+    BYTE pdrv;
+    LBA_t sector;
+    unsigned long used;
+    BYTE data[SECTOR_SIZE];
+} cache[CACHE_ENTRIES];
+static unsigned long cache_clock;
+
+void disk_cache_invalidate(BYTE pdrv)
+{
+    int i;
+    for (i = 0; i < CACHE_ENTRIES; i++)
+        if (cache[i].pdrv == pdrv)
+            cache[i].used = 0;
+}
+
+static int cache_find(BYTE pdrv, LBA_t sector)
+{
+    int i;
+    for (i = 0; i < CACHE_ENTRIES; i++)
+        if (cache[i].used && cache[i].pdrv == pdrv &&
+            cache[i].sector == sector)
+            return i;
+    return -1;
+}
+
+static void cache_store(BYTE pdrv, LBA_t sector, const BYTE *data)
+{
+    int i, victim = 0;
+    for (i = 0; i < CACHE_ENTRIES; i++) {
+        if (cache[i].used && cache[i].pdrv == pdrv &&
+            cache[i].sector == sector) {
+            victim = i;
+            break;
+        }
+        if (cache[i].used < cache[victim].used)
+            victim = i;
+    }
+    cache[victim].pdrv = pdrv;
+    cache[victim].sector = sector;
+    cache[victim].used = ++cache_clock;
+    __builtin_memcpy(cache[victim].data, data, SECTOR_SIZE);
+}
+
 DSTATUS disk_status(BYTE pdrv)
 {
     return pdrv < 2 ? 0 : STA_NOINIT;
@@ -82,12 +134,37 @@ DSTATUS disk_initialize(BYTE pdrv)
 
 DRESULT disk_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count)
 {
-    return rw_sectors(pdrv, buff, sector, count, 0);
+    UINT i;
+    DRESULT r;
+    for (i = 0; i < count; i++) {
+        int e = cache_find(pdrv, sector + i);
+        if (e < 0)
+            break;
+        cache[e].used = ++cache_clock;
+        __builtin_memcpy(buff + i * SECTOR_SIZE, cache[e].data,
+                 SECTOR_SIZE);
+    }
+    if (i == count)
+        return RES_OK;
+    r = rw_sectors(pdrv, buff + i * SECTOR_SIZE, sector + i,
+               count - i, 0);
+    if (r != RES_OK)
+        return r;
+    for (; i < count; i++)
+        cache_store(pdrv, sector + i, buff + i * SECTOR_SIZE);
+    return RES_OK;
 }
 
 DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count)
 {
-    return rw_sectors(pdrv, (BYTE *)buff, sector, count, 1);
+    DRESULT r = rw_sectors(pdrv, (BYTE *)buff, sector, count, 1);
+    UINT i;
+    if (r != RES_OK)
+        return r;
+    for (i = 0; i < count; i++)
+        if (cache_find(pdrv, sector + i) >= 0)
+            cache_store(pdrv, sector + i, buff + i * SECTOR_SIZE);
+    return RES_OK;
 }
 
 DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff)

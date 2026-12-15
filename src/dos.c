@@ -319,6 +319,8 @@ static int ensure_mounted_idx(int idx)
             return 0;
         mounted[idx] = 0;    /* swapped: fall through and remount */
         invalidate_drive(idx);
+        { extern void disk_cache_invalidate(unsigned char);
+          disk_cache_invalidate((unsigned char)idx); }
     }
     drv[0] = (char)('A' + idx);
     drv[1] = ':';
