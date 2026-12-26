@@ -215,7 +215,7 @@ static int conctrl_scroll_range(int first, int count)
     int last = function_row_mode == 3 ? 32 : 31;
 
     if (first < 0 || count <= 0 || first + count > last)
-        return DOS_ERR_INVALID_MODE;
+        return -1;
     iocs_consol(&start, &range);    /* preserve the column count */
     start = first << 4;            /* text row to pixel Y coordinate */
     range = (range & 0xFFFF0000) | (count - 1);
@@ -800,9 +800,15 @@ static int dos_nfiles(struct dos_filbuf *buf)
 
 /* ---------- character I/O ---------- */
 
+/* One input byte.  Key-release and other codes with no ASCII
+ * byte are skipped, as the Human68k CON driver does. */
 static int keyin(void)
 {
-    return iocs0(0x00) & 0xFF;    /* IOCS _B_KEYINP */
+    int c;
+    do {
+        c = iocs0(0x00) & 0xFF;    /* IOCS _B_KEYINP */
+    } while (c == 0);
+    return c;
 }
 
 static int dos_getchar(void)
@@ -810,6 +816,63 @@ static int dos_getchar(void)
     int c = keyin();
     iocs1(0x20, c);            /* IOCS _B_PUTC: echo */
     return c;
+}
+
+/* _INPOUT: CODE low byte $FF = input if available, $FE = peek
+ * (character stays buffered), otherwise output one byte.
+ * Output returns 0; input returns the byte or 0 if none. */
+static int dos_inpout(int code)
+{
+    code &= 0xFF;
+    if (code == 0xFF) {
+        if (!iocs0(0x01))    /* _B_KEYSNS */
+            return 0;
+        return keyin();
+    }
+    if (code == 0xFE)
+        return iocs0(0x01) & 0xFF;    /* _B_KEYSNS peeks */
+    iocs1(0x20, code);
+    return 0;
+}
+
+struct dos_inpbuf {
+    unsigned char max;
+    unsigned char length;
+    char buffer[256];
+};
+
+/* _GETS: line input with echo.  Up to max characters are stored
+ * (buffer holds max+1 with the terminating NUL); further input
+ * only rings the bell and editing continues.  No break check,
+ * no template recall. */
+static int dos_gets(struct dos_inpbuf *inp)
+{
+    int n = 0;
+    for (;;) {
+        int ch = keyin();
+        if (ch == '\r' || ch == '\n')
+            break;
+        if (ch == 0x08 || ch == 0x7F) {
+            if (n > 0) {
+                n--;
+                iocs1(0x20, '\b');
+                iocs1(0x20, ' ');
+                iocs1(0x20, '\b');
+            }
+            continue;
+        }
+        if (n >= inp->max) {
+            iocs1(0x20, 0x07);    /* bell: too long */
+            continue;
+        }
+        inp->buffer[n++] = (char)ch;
+        iocs1(0x20, ch);
+    }
+    inp->buffer[n] = 0;
+    inp->length = (unsigned char)n;
+    iocs1(0x20, '\r');
+    iocs1(0x20, '\n');
+    return n;
 }
 
 /* ---------- memory management and _EXEC ---------- */
@@ -1631,33 +1694,31 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
     /* ----- character I/O ----- */
     case 0x01:    /* _GETCHAR */
         return dos_getchar();
-    case 0x02:    /* _PUTCHAR */
-        iocs1(0x20, ARG_W(0));
-        return ARG_W(0) & 0xFF;
+    case 0x02:    /* _PUTCHAR: one byte out.  Human68k 3.02
+                     returns the cursor position from _B_PUTC,
+                     despite references saying 0 (measured). */
+        return iocs1(0x20, ARG_W(0) & 0xFF);
     case 0x06:    /* _INPOUT */
-        if (ARG_W(0) == 0x00FF) {
-            if (!iocs0(0x01))    /* _B_KEYSNS */
-                return 0;
-            return keyin();
-        }
-        iocs1(0x20, ARG_W(0));
-        return ARG_W(0) & 0xFF;
+        return dos_inpout(ARG_W(0));
     case 0x07:    /* _INKEY */
     case 0x08:    /* _GETC */
         return keyin();
     case 0x09:    /* _PRINT */
         iocs_a1(0x21, ARG_P(0));    /* IOCS _B_PRINT */
         return 0;
-    case 0x0B:    /* _KEYSNS */
-        return iocs0(0x01) ? 0xFF : 0;
-    case 0x0C:    /* _KFLUSH */
+    case 0x0B:    /* _KEYSNS: -1 if input is waiting */
+        return iocs0(0x01) ? -1 : 0;
+    case 0x0C:    /* _KFLUSH: flush, then input per MODE */
         while (iocs0(0x01))
             iocs0(0x00);
-        if (ARG_W(0) == 0x01)
-            return dos_getchar();
-        if (ARG_W(0) == 0x07 || ARG_W(0) == 0x08)
-            return keyin();
-        return 0;
+        switch (ARG_W(0)) {
+        case 0x01: return dos_getchar();
+        case 0x06: return dos_inpout(ARG_W(2));
+        case 0x07:
+        case 0x08: return keyin();
+        case 0x0A: return dos_gets(ARG_P(2));
+        default:   return 0;    /* flush only */
+        }
     case 0x23: {    /* _CONCTRL */
         int mode = ARG_W(0);
         switch (mode) {
@@ -1665,12 +1726,14 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         case 1:    return iocs_a1(0x21, ARG_P(2)); /* _B_PRINT */
         case 2:    return iocs1(0x22, ARG_W(2));  /* _B_COLOR */
         case 3:    return iocs2(0x23, ARG_W(2), ARG_W(4));
-        case 4:    return iocs0(0x24);           /* _B_DOWN_S */
-        case 5:    return iocs0(0x25);           /* _B_UP_S */
-        case 6: case 7: case 8: case 9:
+        case 4:    iocs0(0x24); return 0;        /* _B_DOWN_S */
+        case 5:    iocs0(0x25); return 0;        /* _B_UP_S */
+        case 6: case 7:    /* _B_UP/_B_DOWN: 0 or -1 from IOCS */
+        case 10: case 11:  /* _B_CLR_ST/_ERA_ST: 0 or -1 */
             return iocs1(0x20 + mode, ARG_W(2));
-        case 10: case 11: case 12: case 13:
-            return iocs1(0x20 + mode, ARG_W(2));
+        case 8: case 9: case 12: case 13:
+            iocs1(0x20 + mode, ARG_W(2));
+            return 0;
         case 14:   return conctrl_function_row(ARG_W(2));
         case 15:   return conctrl_scroll_range(ARG_W(2), ARG_W(4));
         case 16:   return conctrl_screen_mode(ARG_W(2));
@@ -2183,35 +2246,8 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
     }
 
     /* ----- misc character/file helpers ----- */
-    case 0x0A: {    /* _GETS: line input with echo */
-        struct {
-            unsigned char max;
-            unsigned char length;
-            char buffer[256];
-        } *inp = ARG_P(0);
-        int n = 0;
-        while (n < inp->max - 1) {
-            int ch = keyin();
-            if (ch == '\r' || ch == '\n')
-                break;
-            if (ch == 0x08 || ch == 0x7F) {
-                if (n > 0) {
-                    n--;
-                    iocs1(0x20, '\b');
-                    iocs1(0x20, ' ');
-                    iocs1(0x20, '\b');
-                }
-                continue;
-            }
-            inp->buffer[n++] = (char)ch;
-            iocs1(0x20, ch);
-        }
-        inp->buffer[n] = 0;
-        inp->length = (unsigned char)n;
-        iocs1(0x20, '\r');
-        iocs1(0x20, '\n');
-        return n;
-    }
+    case 0x0A:    /* _GETS */
+        return dos_gets(ARG_P(0));
     case 0x10:    /* _CONSNS */
     case 0x12:    /* _CINSNS */
     case 0x13:    /* _COUTSNS */
@@ -2233,22 +2269,17 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
             return br ? ch : -1;
         }
     }
-    case 0x1C: {    /* _FGETS */
-        struct {
-            unsigned char max;
-            unsigned char length;
-            char buffer[256];
-        } *inp = ARG_P(0);
+    case 0x1C: {    /* _FGETS: up to max chars; the newline is
+                       consumed and replaced by the terminating NUL */
+        struct dos_inpbuf *inp = ARG_P(0);
         int n = 0;
         idx = handle_idx(ARG_W(4));
         if (idx < 0 && ARG_W(4) != 0)
             return DOS_ERR_BAD_HANDLE;
-        while (n < inp->max - 1) {
+        while (n < inp->max) {
             int ch;
             if (ARG_W(4) == 0) {
                 ch = keyin();
-                if (ch == '\r' || ch == '\n')
-                    break;
             } else {
                 unsigned char c1;
                 UINT br;
@@ -2257,9 +2288,21 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
                     break;
                 ch = c1;
             }
-            inp->buffer[n++] = (char)ch;
-            if (ch == '\n')
+            if (ch == 0x0A)
                 break;
+            if (ch == 0x0D) {
+                if (ARG_W(4) != 0) {
+                    /* consume a following LF of a CRLF pair */
+                    unsigned char c1;
+                    UINT br;
+                    if (f_read(&handles[idx].fil, &c1, 1, &br) ==
+                        FR_OK && br == 1 && c1 != 0x0A)
+                        f_lseek(&handles[idx].fil,
+                                f_tell(&handles[idx].fil) - 1);
+                }
+                break;
+            }
+            inp->buffer[n++] = (char)ch;
         }
         inp->buffer[n] = 0;
         inp->length = (unsigned char)n;
