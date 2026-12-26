@@ -59,6 +59,7 @@ FLOAT2.Xは不要です。
 | `$FF1D` | `_FPUTC` | ハンドルへ1文字出力 |
 | `$FF1E` | `_FPUTS` | ハンドルへ文字列出力 |
 | `$FF23` | `_CONCTRL` | コンソール制御 |
+| `$FF24` | `_KEYCTRL` | キー入力・シフトキー状態（モード4のINS設定はダミー） |
 
 #### ファイルI/O
 
@@ -147,7 +148,7 @@ FLOAT2.X相当の浮動小数点パッケージを内蔵しています。
 | `$FE04`〜`$FE06` | `__UMUL` `__UDIV` `__UMOD` | unsigned long乗除算・剰余 |
 | `$FE08`〜`$FE09` | `__IMUL` `__IDIV` | int乗除算 |
 | `$FE0C`〜`$FE0E` | `__RANDOMIZE` `__SRAND` `__RAND` | 乱数 |
-| `$FE10`〜`$FE17` | `__STOL` `__LTOS` `__STOH` `__HTOS` `__STOO` `__OTOS` `__STOB` `__BTOS` | 文字列⇔整数変換 |
+| `$FE10`〜`$FE18` | `__STOL` `__LTOS` `__STOH` `__HTOS` `__STOO` `__OTOS` `__STOB` `__BTOS` `__IUSING` | 文字列⇔整数変換 |
 | `$FE1A`〜`$FE1F` | `__LTOD` `__DTOL` `__LTOF` `__FTOL` `__FTOD` `__DTOF` | int/float/double相互変換 |
 | `$FE20`〜`$FE26` | `__VAL` `__USING` `__STOD` `__DTOS` `__ECVT` `__FCVT` `__GCVT` | 文字列⇔double変換 |
 | `$FE28`〜`$FE2F` | double比較・四則演算・剰余 | |

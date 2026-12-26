@@ -367,6 +367,26 @@ int fefunc_dispatch(int fn, unsigned long *regs, unsigned short *frame,
         regs[8] = (unsigned long)p;
         break;
     }
+    case 0x18: {    /* __IUSING: int -> right-justified string */
+        char *p = (char *)regs[8];
+        int width = regs[1] & 0xFF;
+        char tmp[12];
+        int i = 0, len;
+        unsigned long v = x < 0 ? 0UL - ux : ux;
+        do {
+            tmp[i++] = '0' + v % 10;
+            v /= 10;
+        } while (v);
+        if (x < 0)
+            tmp[i++] = '-';
+        len = i;
+        while (width-- > len)
+            *p++ = ' ';
+        while (i > 0) *p++ = tmp[--i];
+        *p = 0;
+        regs[8] = (unsigned long)p;
+        break;
+    }
     case 0x1A:    /* __LTOD */
         du.d = (double)x;
         regs[0] = (unsigned long)(du.u >> 32);

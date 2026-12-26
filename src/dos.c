@@ -1077,11 +1077,15 @@ static int read_exact(FIL *fil, void *buf, unsigned long len)
 
 /* load an .X file into a fresh memory block; on success returns
  * slot index in loaded[] or negative DOS error.  If loadaddr is
- * non-NULL (mode 3), load there instead without PSP/block. */
+ * non-NULL (mode 3), load there instead without PSP/block and
+ * return the loaded size (text+data+BSS), as Human68k does;
+ * limit is then the limit address, not a size.  filetype is the
+ * _EXEC file-pointer top byte: 0 = by extension, 1 = .R,
+ * 2 = .Z (unsupported), 3 = .X. */
 static int load_program(const char *file,
             const struct dos_comline *cmdline,
             const char *envptr,
-            void *loadaddr, unsigned long limit)
+            void *loadaddr, unsigned long limit, int filetype)
 {
     FIL fil;
     unsigned char hdrbuf[64];
@@ -1102,7 +1106,8 @@ static int load_program(const char *file,
     r = f_open(&fil, norm_path(file), FA_READ);
     if (r != FR_OK)
         return dos_err(r);
-    if (read_exact(&fil, hdrbuf, 64) < 0 ||
+    err = read_exact(&fil, hdrbuf, 64);
+    if (filetype == 1 || err < 0 ||
         hdrbuf[0] != 'H' || hdrbuf[1] != 'U') {
         /* .R: relative-address executable, no header; the
          * whole file is the image and entry is at offset 0. */
@@ -1111,8 +1116,9 @@ static int load_program(const char *file,
         for (p = file; *p; p++)
             if (*p == '.')
                 dot = p;
-        if (!(dot[0] == '.' && (dot[1] == 'R' || dot[1] == 'r') &&
-              dot[2] == 0)) {
+        if (filetype != 1 &&
+            !(filetype == 0 && dot[0] == '.' &&
+              (dot[1] == 'R' || dot[1] == 'r') && dot[2] == 0)) {
             f_close(&fil);
             return DOS_ERR_INVALID_FN;    /* not an .X/.R file */
         }
@@ -1151,7 +1157,8 @@ have_header:
 
     if (loadaddr) {
         prog = loadaddr;
-        if (limit && image_size + hdr.bss_size > limit) {
+        if (limit &&
+            (unsigned long)prog + image_size + hdr.bss_size > limit) {
             f_close(&fil);
             return DOS_ERR_DENIED;
         }
@@ -1304,7 +1311,7 @@ have_header:
     f_close(&fil);
 
     if (loadaddr)
-        return (int)(prog + hdr.entry);
+        return (int)(image_size + hdr.bss_size);
 
     /* PSP setup */
     memset(psp, 0, sizeof *psp);
@@ -1503,25 +1510,35 @@ static int dos_exec(int mode, const void *arg1, const void *arg2,
             const void *arg3)
 {
     int slot;
+    /* Modes 0-3: the file pointer's top byte selects the file
+     * type (0 = by extension, 1 = .R, 2 = .Z, 3 = .X); the
+     * pathname itself is in the low 24 bits.  X-BASIC loads its
+     * .FNC modules with top byte 3. */
+    int filetype = mode == 4 ? 0 :
+                   (int)((unsigned long)arg1 >> 24);
+    const char *file = (const char *)
+        ((unsigned long)arg1 & 0x00FFFFFFUL);
 
+    if (mode != 4 && filetype == 2)
+        return DOS_ERR_INVALID_FN;    /* .Z unsupported */
     switch (mode) {
     case 0:        /* _LOADEXEC: load and execute */
-        slot = load_program(arg1, arg2, arg3, NULL, 0);
+        slot = load_program(file, arg2, arg3, NULL, 0, filetype);
         if (slot < 0)
             return slot;
         return run_loaded(slot);
     case 1:        /* _LOAD: load only, return MCB address */
-        slot = load_program(arg1, arg2, arg3, NULL, 0);
+        slot = load_program(file, arg2, arg3, NULL, 0, filetype);
         if (slot < 0)
             return slot;
         return (int)loaded[slot].mcb;
     case 2: {    /* _PATHCHK: check the file can be found */
         char path[176];
         FILINFO fno;
-        if (ensure_mounted_path(arg1) == 0 &&
-            f_stat(norm_path(arg1), &fno) == FR_OK)
+        if (ensure_mounted_path(file) == 0 &&
+            f_stat(norm_path(file), &fno) == FR_OK)
             return 0;
-        strncpy(path, arg1, sizeof path - 5);
+        strncpy(path, file, sizeof path - 5);
         path[sizeof path - 5] = 0;
         strcat(path, ".X");
         if (ensure_mounted_path(path) == 0 &&
@@ -1530,8 +1547,8 @@ static int dos_exec(int mode, const void *arg1, const void *arg2,
         return DOS_ERR_NO_FILE;
     }
     case 3:        /* _LOADONLY: load at specified address */
-        return load_program(arg1, NULL, NULL,
-                    (void *)arg2, (unsigned long)arg3);
+        return load_program(file, NULL, NULL,
+                    (void *)arg2, (unsigned long)arg3, filetype);
     case 4: {    /* _EXECONLY: execute a loaded program */
         int i;
         for (i = 0; i < MAX_LOADED; i++)
@@ -1610,6 +1627,16 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         case 16:   return conctrl_screen_mode(ARG_W(2));
         case 17:   iocs0(0xAE); return 0; /* _OS_CURON */
         case 18:   iocs0(0xAF); return 0; /* _OS_CUROF */
+        default:   return DOS_ERR_INVALID_MODE;
+        }
+    }
+    case 0x24: {    /* _KEYCTRL */
+        switch (ARG_W(0)) {
+        case 0:    return iocs0(0x00);  /* _B_KEYINP */
+        case 1:    return iocs0(0x01);  /* _B_KEYSNS */
+        case 2:    return iocs0(0x02);  /* _B_SFTSNS */
+        case 3:    return iocs1(0x04, ARG_W(2)); /* _BITSNS */
+        case 4:    return 0;            /* _K_INSMOD: no CON state */
         default:   return DOS_ERR_INVALID_MODE;
         }
     }
