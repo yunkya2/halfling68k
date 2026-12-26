@@ -737,6 +737,55 @@ static int dos_files(struct dos_filbuf *buf, const char *name, int atr)
     return search_next(slot, buf);
 }
 
+/* _FILES extended mode: write the 88-byte path expansion at
+ * buffer+53 (drive "A:", path[65], name1[8], ext[3], name2[10]),
+ * like _NAMESTS but with the drive in letter form.  The name is
+ * the search pattern as given, not the file found. */
+static void fill_files_ext(unsigned char *buf, const char *name)
+{
+    const char *p = name, *slash = NULL, *dot = NULL;
+    int i, n;
+
+    memset(buf, 0, 88);
+    if (p[0] && p[1] == ':') {
+        buf[0] = p[0] & ~0x20;
+        p += 2;
+    } else {
+        buf[0] = 'A' + cur_drive_idx();
+    }
+    buf[1] = ':';
+    for (const char *q = p; *q; q++)
+        if (*q == '\\' || *q == '/')
+            slash = q;
+    buf[2] = '\\';
+    if (slash) {
+        const char *q = p;
+        if (*q == '\\' || *q == '/')
+            q++;
+        n = slash - q;
+        if (n > 62) n = 62;
+        for (i = 0; i < n; i++)
+            buf[3 + i] = q[i] == '/' ? '\\' : q[i];
+        if (n > 0)
+            buf[3 + n] = '\\';
+        p = slash + 1;
+    }
+    for (const char *q = p; *q; q++)
+        if (*q == '.')
+            dot = q;
+    n = dot && dot != p ? dot - p : (int)strlen(p);
+    for (i = 0; i < 8; i++)
+        buf[67 + i] = i < n ? p[i] : ' ';
+    if (n > 8) {
+        int m = n - 8;
+        if (m > 10) m = 10;
+        memcpy(buf + 78, p + 8, m);
+    }
+        n = dot ? (int)strlen(dot + 1) : 0;
+        for (i = 0; i < 3; i++)
+            buf[75 + i] = i < n ? dot[1 + i] : ' ';
+}
+
 static int dos_nfiles(struct dos_filbuf *buf)
 {
     int slot;
@@ -1632,7 +1681,8 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
     }
     case 0x24: {    /* _KEYCTRL */
         switch (ARG_W(0)) {
-        case 0:    return iocs0(0x00);  /* _B_KEYINP */
+        case 0:    /* key input; Human68k 3.02 does not wait */
+            return iocs0(0x01) ? iocs0(0x00) : 0;
         case 1:    return iocs0(0x01);  /* _B_KEYSNS */
         case 2:    return iocs0(0x02);  /* _B_SFTSNS */
         case 3:    return iocs1(0x04, ARG_W(2)); /* _BITSNS */
@@ -1739,11 +1789,15 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
                 slash = q;
         buf[2] = '\\';
         if (slash) {
-            n = slash - p;
+            const char *q = p;
+            if (*q == '\\' || *q == '/')
+                q++;
+            n = slash - q;
             if (n > 62) n = 62;
             for (i = 0; i < n; i++)
-                buf[3 + i] = p[i] == '/' ? '\\' : p[i];
-            buf[3 + n] = '\\';
+                buf[3 + i] = q[i] == '/' ? '\\' : q[i];
+            if (n > 0)
+                buf[3 + n] = '\\';
             p = slash + 1;
         }
         for (const char *q = p; *q; q++)
@@ -1757,8 +1811,9 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
             if (m > 10) m = 10;
             memcpy(buf + 78, p + 8, m);
         }
-        for (i = 0; i < 3; i++)
-            buf[75 + i] = dot && dot[1 + i] ? dot[1 + i] : ' ';
+            n = dot ? (int)strlen(dot + 1) : 0;
+            for (i = 0; i < 3; i++)
+                buf[75 + i] = i < n ? dot[1 + i] : ' ';
         return 0;
     }
     case 0x37: {    /* _NAMECK: expand filename into buffer
@@ -1767,7 +1822,7 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
         char *buf = ARG_P(4);
         const char *p = name, *slash = NULL, *dot = NULL;
         int n;
-        memset(buf, 0, 92);
+        memset(buf, 0, 91);
         if (p[0] && p[1] == ':') {
             buf[0] = p[0];
             buf[1] = ':';
@@ -1967,17 +2022,26 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
                 p += 2;
             if (*p == '/' || *p == '\\')
                 p++;
-            strcpy(buf, p);
+            /* Human68k buffer is 65 bytes; truncate long paths */
+            strncpy(buf, p, 64);
+            buf[64] = 0;
         }
         for (i = 0; buf[i]; i++)
             if (buf[i] == '/')
                 buf[i] = '\\';
         return 0;
     }
-    case 0x4E:    /* _FILES */
-        return dos_files(ARG_P(0), norm_path(ARG_P(4)), ARG_W(8));
+    case 0x4E: {    /* _FILES; buffer+$80000000 = extended mode */
+        unsigned long bufaddr = ARG_L(0);
+        int rc = dos_files((void *)(bufaddr & 0x7FFFFFFFUL),
+                           norm_path(ARG_P(4)), ARG_W(8));
+        if (bufaddr & 0x80000000UL)
+            fill_files_ext((unsigned char *)(bufaddr & 0x7FFFFFFFUL) + 53,
+                           ARG_P(4));
+        return rc;
+    }
     case 0x4F:    /* _NFILES */
-        return dos_nfiles(ARG_P(0));
+        return dos_nfiles((void *)(ARG_L(0) & 0x7FFFFFFFUL));
     case 0x56:    /* _RENAME (v2 numbering) */
     case 0x86:    /* _RENAME */
         err = ensure_mounted_path(ARG_P(0));
@@ -2183,6 +2247,8 @@ int dos_dispatch(int fn, const void *args, unsigned short *frame,
             int ch;
             if (ARG_W(4) == 0) {
                 ch = keyin();
+                if (ch == '\r' || ch == '\n')
+                    break;
             } else {
                 unsigned char c1;
                 UINT br;
